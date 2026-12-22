@@ -1,0 +1,162 @@
+import glob
+import os
+import zipfile
+import numpy as np
+import pandas as pd
+
+# ============================================================
+# 1. PATHS & SETTINGS
+# ============================================================
+ZIP_PATH = "/content/MachineLearningCSV.zip"      # or wherever you uploaded/downloaded it
+EXTRACT_DIR = "/content/cicids2017_raw"
+OUT_CSV = "/content/cicids2017_flow_20feat.csv"
+WINDOW_SEC = 120.0
+
+BASE_15 = [
+    "Flow Duration",
+    "Total Fwd Packets",
+    "Total Backward Packets",
+    "Total Length of Fwd Packets",
+    "Total Length of Bwd Packets",
+    "Flow Packets/s",
+    "Flow IAT Mean",
+    "Flow IAT Max",
+    "Fwd IAT Min",
+    "Packet Length Std",
+    "SYN Flag Count",
+    "ACK Flag Count",
+    "RST Flag Count",
+    "Init_Win_bytes_forward",
+    "Init_Win_bytes_backward",
+]
+
+CUSTOM_5 = [
+    "Inter_Flow_Time_Delta",
+    "Flow_Frequency_Window",
+    "Unique_Dst_Ports_Window",
+    "Bytes_Per_Packet_Ratio",
+    "SYN_ACK_Ratio",
+]
+
+# ============================================================
+# 2. UNZIP & LOAD ALL RAW CSV FILES
+# ============================================================
+if os.path.exists(ZIP_PATH) and not glob.glob(f"{EXTRACT_DIR}/**/*.csv", recursive=True):
+    os.makedirs(EXTRACT_DIR, exist_ok=True)
+    with zipfile.ZipFile(ZIP_PATH, "r") as z:
+        z.extractall(EXTRACT_DIR)
+
+csv_files = sorted(glob.glob(f"{EXTRACT_DIR}/**/*.csv", recursive=True))
+if not csv_files:
+    raise FileNotFoundError(f"No CSV files found in {EXTRACT_DIR}. Upload/download MachineLearningCSV.zip first.")
+
+print(f"Found {len(csv_files)} CSV files:")
+dfs = []
+for f in csv_files:
+    print("  -", os.path.basename(f))
+    df = pd.read_csv(f, low_memory=False)
+    df.columns = df.columns.str.strip()  # remove leading/trailing spaces in CICFlowMeter headers
+    dfs.append(df)
+
+data = pd.concat(dfs, ignore_index=True)
+print(f"Loaded raw shape: {data.shape}")
+
+# ============================================================
+# 3. CLEAN ROWS (DUPLICATES, NaN, INF)
+# ============================================================
+data = data.drop_duplicates().copy()
+
+meta_cols = {"Flow ID", "Source IP", "Destination IP", "Timestamp", "Label"}
+num_cols = [c for c in data.columns if c not in meta_cols]
+for c in num_cols:
+    data[c] = pd.to_numeric(data[c], errors="coerce")
+
+data.replace([np.inf, -np.inf], np.nan, inplace=True)
+
+# Verify required 15 base columns exist
+missing_base = [c for c in BASE_15 if c not in data.columns]
+if missing_base:
+    raise KeyError(f"Missing base columns in CSVs: {missing_base}")
+
+# Drop rows with NaN in the 15 base features (and Label if present)
+dropna_cols = BASE_15 + (["Label"] if "Label" in data.columns else [])
+data = data.dropna(subset=dropna_cols).reset_index(drop=True)
+print(f"After cleaning shape: {data.shape}")
+
+# ============================================================
+# 4. COMPUTE 5 CUSTOM FEATURES (120s WINDOW + RATIOS)
+# ============================================================
+has_src_ip = "Source IP" in data.columns
+has_dst_port = "Destination Port" in data.columns
+has_ts = "Timestamp" in data.columns
+
+if has_ts:
+    ts = pd.to_datetime(data["Timestamp"], errors="coerce")
+    # Fill unparseable timestamps sequentially so windowing never breaks
+    ts_sec = (ts.astype("int64") / 1e9).to_numpy(dtype=np.float64)
+    if np.isnan(ts_sec).any():
+        ts_sec = np.where(np.isnan(ts_sec), np.arange(len(data), dtype=np.float64), ts_sec)
+    data["_ts_sec"] = ts_sec
+else:
+    print("[WARN] 'Timestamp' column not found — using sequential fallback for 120s window.")
+    data["_ts_sec"] = np.arange(len(data), dtype=np.float64)
+
+if has_src_ip:
+    print("Computing 120s sliding-window features per Source IP...")
+    data = data.sort_values(["Source IP", "_ts_sec"], kind="mergesort").reset_index(drop=True)
+    grp = data.groupby("Source IP", sort=False)
+
+    data["Inter_Flow_Time_Delta"] = grp["_ts_sec"].diff().fillna(0.0).clip(lower=0.0)
+
+    n = len(data)
+    flow_freq = np.ones(n, dtype=np.float64)
+    uniq_ports = np.ones(n, dtype=np.float64)
+
+    ts_all = data["_ts_sec"].to_numpy()
+    port_all = data["Destination Port"].fillna(-1).to_numpy() if has_dst_port else np.zeros(n)
+
+    for _, idx in grp.indices.items():
+        idx = np.sort(idx)
+        t_arr = ts_all[idx]
+        p_arr = port_all[idx]
+        left = 0
+        for i in range(len(idx)):
+            while t_arr[i] - t_arr[left] > WINDOW_SEC:
+                left += 1
+            flow_freq[idx[i]] = i - left + 1
+            uniq_ports[idx[i]] = len(set(p_arr[left : i + 1]))
+
+    data["Flow_Frequency_Window"] = flow_freq
+    data["Unique_Dst_Ports_Window"] = uniq_ports
+else:
+    print("[WARN] 'Source IP' column not found — filling window features with defaults.")
+    data["Inter_Flow_Time_Delta"] = 0.0
+    data["Flow_Frequency_Window"] = 1.0
+    data["Unique_Dst_Ports_Window"] = 1.0
+
+# Ratio features
+total_pkts = data["Total Fwd Packets"] + data["Total Backward Packets"]
+total_bytes = data["Total Length of Fwd Packets"] + data["Total Length of Bwd Packets"]
+data["Bytes_Per_Packet_Ratio"] = np.where(total_pkts > 0, total_bytes / total_pkts, 0.0)
+
+syn_cnt = data["SYN Flag Count"]
+ack_cnt = data["ACK Flag Count"]
+denom = syn_cnt + ack_cnt
+data["SYN_ACK_Ratio"] = np.where(denom > 0, np.clip(syn_cnt / denom, 0.0, 1.0), 0.0)
+
+# ============================================================
+# 5. SELECT FINAL 20 FEATURES (+ LABEL) & SAVE
+# ============================================================
+final_cols = BASE_15 + CUSTOM_5
+if "Label" in data.columns:
+    final_cols.append("Label")
+
+out = data[final_cols].copy()
+out.replace([np.inf, -np.inf], np.nan, inplace=True)
+out = out.dropna().reset_index(drop=True)
+
+out.to_csv(OUT_CSV, index=False)
+print(f"\nSaved {len(out):,} rows x {len(out.columns)} columns -> {OUT_CSV}")
+if "Label" in out.columns:
+    print("\nLabel distribution:")
+    print(out["Label"].value_counts())
