@@ -1,0 +1,21 @@
+Feature,Importance_Gain
+Flow_Frequency_Window,0.5774047
+Unique_Dst_Ports_Window,0.15375747
+ACK Flag Count,0.05212963
+Init_Win_bytes_forward,0.044828497
+Total Length of Fwd Packets,0.033869933
+Init_Win_bytes_backward,0.025062488
+Packet Length Std,0.020667564
+Total Length of Bwd Packets,0.016954847
+Bytes_Per_Packet_Ratio,0.012758377
+Total Fwd Packets,0.011125776
+Fwd IAT Min,0.009943089
+Inter_Flow_Time_Delta,0.008809215
+SYN Flag Count,0.007592087
+Total Backward Packets,0.0072803246
+Flow IAT Mean,0.0051931427
+SYN_ACK_Ratio,0.0040561445
+Flow Packets/s,0.0036765765
+Flow Duration,0.0027378865
+Flow IAT Max,0.0021522525
+RST Flag Count,0.0

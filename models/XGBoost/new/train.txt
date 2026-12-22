@@ -1,0 +1,737 @@
+import gc
+import json
+import logging
+import os
+import shutil
+import time
+import warnings
+import zipfile
+from typing import Dict, List, Optional, Tuple
+
+import joblib
+import numpy as np
+import optuna
+import pandas as pd
+from sklearn.metrics import (
+    accuracy_score,
+    balanced_accuracy_score,
+    confusion_matrix,
+    matthews_corrcoef,
+    precision_recall_fscore_support,
+)
+from sklearn.model_selection import StratifiedGroupKFold
+from sklearn.preprocessing import StandardScaler
+
+import xgboost as xgb
+from xgboost import XGBClassifier
+
+warnings.filterwarnings("ignore")
+optuna.logging.set_verbosity(optuna.logging.WARNING)
+
+for handler in logging.root.handlers[:]:
+    logging.root.removeHandler(handler)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    datefmt="%H:%M:%S",
+)
+logger = logging.getLogger("XGBoost_Packet16_Deploy")
+
+# =============================================================================
+# CONFIGURATION (Matches Packet-TCN Dataset, Block Split & StratifiedGroupKFold CV)
+# =============================================================================
+MOUNT_DRIVE = False
+BACKUP_TO_DRIVE = True
+DOWNLOAD_BUNDLE = False
+
+NPZ_DIR = "/content/cicids_pkt16"
+OUTPUT_PREFIX = "xgb_pkt16"
+MODEL_SAVE_PATH = f"{OUTPUT_PREFIX}_model.json"
+SCALER_SAVE_PATH = f"{OUTPUT_PREFIX}_scaler.joblib"
+DEPLOY_CONFIG_JSON = f"{OUTPUT_PREFIX}_deploy_config.json"
+DEPLOY_ZIP_PATH = f"{OUTPUT_PREFIX}_deploy_bundle.zip"
+
+# Split settings (100% identical to Packet-TCN)
+BLOCK_SIZE = 250
+TRAIN_RATIO = 0.70
+VAL_RATIO = 0.10
+MAX_PKTS = 16
+NUM_FEATS = 8
+SEED = 42
+SPLIT_SEED = 42
+
+# Optuna Hyperparameter Optimization Settings (Train vs Val ONLY)
+USE_OPTUNA = True
+OPTUNA_TRIALS = 20
+OPTUNA_TIMEOUT_SEC = None
+BO_MAX_TREES = 200
+BO_EARLY_STOPPING = 20
+
+# Cross-Validation (Identical to Packet-TCN: 5-Fold StratifiedGroupKFold on Train+Val)
+USE_CROSS_VALIDATION = True
+CV_FOLDS = 5
+
+# Final Model Settings
+N_ESTIMATORS = 300
+EARLY_STOPPING = 25
+TUNE_METRIC = "mcc"          # Matches Packet-TCN ("mcc", "balanced_acc", "f1", "f2")
+MIN_THRESHOLD = 0.05
+MAX_THRESHOLD = 0.95
+
+DEVICE = "auto"
+N_JOBS = -1
+
+PACKET_FEATURES: List[str] = [
+    "log1p_pkt_len", "direction", "log1p_iat_us",
+    "flag_syn", "flag_ack", "flag_fin", "flag_rst", "flag_psh",
+]
+CLASS_NAMES = ["BENIGN", "ATTACK"]
+
+if MOUNT_DRIVE:
+    from google.colab import drive
+    drive.mount("/content/drive")
+
+if DEVICE == "auto":
+    try:
+        import torch
+        ACTIVE_DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+        if ACTIVE_DEVICE == "cuda":
+            print("GPU Device:     ", torch.cuda.get_device_name(0))
+    except Exception:
+        ACTIVE_DEVICE = "cpu"
+else:
+    ACTIVE_DEVICE = DEVICE
+
+print("XGBoost version:", xgb.__version__)
+print("Optuna version: ", getattr(optuna, "__version__", "installed"))
+print("Active device:  ", ACTIVE_DEVICE.upper(), "| CPU Threads: ALL (-1)")
+
+
+# =============================================================================
+# 1. Load .npz Packet Tensors, Feature Extraction & Block-Stratified Split
+# =============================================================================
+def load_packet_npz_dataset(npz_dir: str) -> Tuple[np.ndarray, np.ndarray]:
+    order = ["monday.npz", "tuesday.npz", "wednesday.npz", "thursday.npz", "friday.npz"]
+    X_list, y_list = [], []
+    for fname in order:
+        fpath = os.path.join(npz_dir, fname)
+        if not os.path.exists(fpath):
+            continue
+        data = np.load(fpath)
+        X_day = data["X"].astype(np.float32)
+        y_day = data["y"].astype(np.int64)
+        X_list.append(X_day)
+        y_list.append(y_day)
+        logger.info("Loaded %-15s | flows=%9,d | attacks=%8,d | benign=%9,d",
+                    fname, len(y_day), int(y_day.sum()), int((y_day == 0).sum()))
+
+    if not X_list:
+        raise FileNotFoundError(f"No .npz files found in {npz_dir}")
+
+    X_all = np.concatenate(X_list, axis=0)
+    y_all = np.concatenate(y_list, axis=0)
+    logger.info("Total Dataset: X=%s, y=%s, Attack Ratio=%.2f%%",
+                X_all.shape, y_all.shape, y_all.mean() * 100.0)
+    return X_all, y_all
+
+
+def build_tabular_feature_names() -> List[str]:
+    flat_names = [f"p{p}_{feat}" for p in range(MAX_PKTS) for feat in PACKET_FEATURES]
+    agg_names = [
+        "valid_pkt_count", "fwd_pkt_count", "bwd_pkt_count", "fwd_bwd_pkt_ratio",
+        "pkt_len_mean", "pkt_len_std", "pkt_len_max", "pkt_len_min",
+        "iat_us_mean", "iat_us_std", "iat_us_max", "iat_us_min",
+        "sum_flag_syn", "sum_flag_ack", "sum_flag_fin", "sum_flag_rst", "sum_flag_psh",
+        "syn_ack_ratio",
+    ]
+    return flat_names + agg_names
+
+
+def extract_packet_tabular_features(X_3d: np.ndarray) -> np.ndarray:
+    """Convert (N, 16, 8) packet tensor into (N, 146) tabular features for XGBoost."""
+    n = X_3d.shape[0]
+    flat = X_3d.reshape(n, MAX_PKTS * NUM_FEATS)
+
+    # Real packet mask: direction != 0.0 (zero-padded slots have direction == 0.0)
+    valid = (X_3d[:, :, 1] != 0.0)
+    valid_f = valid.astype(np.float32)
+    valid_cnt = np.maximum(1.0, valid_f.sum(axis=1, keepdims=True))
+
+    fwd_cnt = (X_3d[:, :, 1] > 0.0).sum(axis=1, keepdims=True).astype(np.float32)
+    bwd_cnt = (X_3d[:, :, 1] < 0.0).sum(axis=1, keepdims=True).astype(np.float32)
+    fb_ratio = fwd_cnt / (bwd_cnt + 1.0)
+
+    # Masked statistics for log1p_pkt_len (col 0) and log1p_iat_us (col 2)
+    pkt_len = np.where(valid, X_3d[:, :, 0], np.nan)
+    iat_us = np.where(valid, X_3d[:, :, 2], np.nan)
+
+    len_mean = np.nan_to_num(np.nanmean(pkt_len, axis=1, keepdims=True), nan=0.0)
+    len_std = np.nan_to_num(np.nanstd(pkt_len, axis=1, keepdims=True), nan=0.0)
+    len_max = np.nan_to_num(np.nanmax(pkt_len, axis=1, keepdims=True), nan=0.0)
+    len_min = np.nan_to_num(np.nanmin(pkt_len, axis=1, keepdims=True), nan=0.0)
+
+    iat_mean = np.nan_to_num(np.nanmean(iat_us, axis=1, keepdims=True), nan=0.0)
+    iat_std = np.nan_to_num(np.nanstd(iat_us, axis=1, keepdims=True), nan=0.0)
+    iat_max = np.nan_to_num(np.nanmax(iat_us, axis=1, keepdims=True), nan=0.0)
+    iat_min = np.nan_to_num(np.nanmin(iat_us, axis=1, keepdims=True), nan=0.0)
+
+    # TCP flag sums across valid packets (cols 3..7)
+    flags_sum = (X_3d[:, :, 3:8] * valid_f[:, :, None]).sum(axis=1)
+    syn_ack_ratio = flags_sum[:, 0:1] / (flags_sum[:, 1:2] + 1.0)
+
+    agg = np.hstack([
+        valid_f.sum(axis=1, keepdims=True), fwd_cnt, bwd_cnt, fb_ratio,
+        len_mean, len_std, len_max, len_min,
+        iat_mean, iat_std, iat_max, iat_min,
+        flags_sum, syn_ack_ratio,
+    ]).astype(np.float32)
+
+    return np.hstack([flat, agg]).astype(np.float32)
+
+
+def make_block_indices(
+    n: int, block: int, train_ratio: float, val_ratio: float, seed: int, y_all: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Exact same contiguous block split as Packet-TCN."""
+    nb = (n + block - 1) // block
+    rows = np.arange(n)
+    block_of = rows // block
+
+    block_class = np.zeros(nb, dtype=np.int64)
+    for b in range(nb):
+        seg = y_all[b * block : min(n, (b + 1) * block)]
+        block_class[b] = 1 if seg.mean() >= 0.10 else 0
+
+    rng = np.random.default_rng(seed)
+    role = np.empty(nb, dtype=np.int8)
+    for cls in np.unique(block_class):
+        b_ids = np.where(block_class == cls)[0]
+        rng.shuffle(b_ids)
+        m = len(b_ids)
+        n_tr = max(1, int(round(m * train_ratio)))
+        n_va = max(1, int(round(m * val_ratio))) if m >= 3 else 0
+        if n_tr + n_va > m:
+            n_va = max(0, m - n_tr)
+        role[b_ids[:n_tr]] = 0
+        role[b_ids[n_tr:n_tr + n_va]] = 1
+        role[b_ids[n_tr + n_va:]] = 2
+
+    r = role[block_of]
+    return rows[r == 0], rows[r == 1], rows[r == 2]
+
+
+def fit_packet_scaler(X_train_3d: np.ndarray) -> StandardScaler:
+    """Identical selective StandardScaler on non-padded continuous features (cols 0 and 2)."""
+    scaler = StandardScaler()
+    valid_mask = X_train_3d[:, :, 1] != 0.0
+    scaler.fit(X_train_3d[valid_mask][:, [0, 2]])
+    return scaler
+
+
+def transform_packet_to_tabular(X_3d: np.ndarray, scaler: StandardScaler) -> np.ndarray:
+    """Scale continuous features on real packets (preserving padding=0), then extract 146 tabular features."""
+    X_scaled = X_3d.copy()
+    valid_mask = X_scaled[:, :, 1] != 0.0
+    cont = X_scaled[valid_mask][:, [0, 2]]
+    X_scaled[valid_mask, 0] = (cont[:, 0] - scaler.mean_[0]) / scaler.scale_[0]
+    X_scaled[valid_mask, 2] = (cont[:, 1] - scaler.mean_[1]) / scaler.scale_[1]
+    return extract_packet_tabular_features(X_scaled)
+
+
+def compute_scale_pos_weight(y_train: np.ndarray, boost_factor: float = 1.0) -> float:
+    neg_count = float((y_train == 0).sum())
+    pos_count = float((y_train == 1).sum())
+    base_ratio = (neg_count / pos_count) if pos_count > 0 else 1.0
+    return base_ratio * boost_factor
+
+
+# =============================================================================
+# 2. Optuna HPO, StratifiedGroupKFold CV (Same as TCN), Threshold & Metrics
+# =============================================================================
+def run_optuna_xgb(
+    X_train: np.ndarray,
+    y_train: np.ndarray,
+    X_val: np.ndarray,
+    y_val: np.ndarray,
+    n_trials: int = 20,
+    timeout_sec: Optional[int] = None,
+    output_prefix: str = "xgb_pkt16",
+) -> Dict:
+    logger.info("=" * 85)
+    logger.info("STARTING OPTUNA HYPERPARAMETER OPTIMIZATION (%d Trials)", n_trials)
+    logger.info("=" * 85)
+
+    t0_opt = time.time()
+    trial_logs = []
+    sampler = optuna.samplers.TPESampler(seed=SEED)
+    study = optuna.create_study(direction="maximize", sampler=sampler, study_name="XGBoost_Packet16_HPO")
+
+    def objective(trial: optuna.Trial) -> float:
+        t_trial = time.time()
+        max_depth = trial.suggest_int("max_depth", 4, 12)
+        learning_rate = trial.suggest_float("learning_rate", 0.02, 0.25, log=True)
+        subsample = trial.suggest_float("subsample", 0.65, 1.00, step=0.05)
+        colsample_bytree = trial.suggest_float("colsample_bytree", 0.60, 1.00, step=0.05)
+        min_child_weight = trial.suggest_float("min_child_weight", 1.0, 20.0, log=True)
+        reg_alpha = trial.suggest_float("reg_alpha", 1e-4, 5.0, log=True)
+        reg_lambda = trial.suggest_float("reg_lambda", 0.1, 10.0, log=True)
+        pos_weight_boost = trial.suggest_float("pos_weight_boost", 0.5, 2.5, step=0.1)
+
+        spw = compute_scale_pos_weight(y_train, boost_factor=pos_weight_boost)
+
+        clf = XGBClassifier(
+            n_estimators=BO_MAX_TREES,
+            max_depth=max_depth,
+            learning_rate=learning_rate,
+            min_child_weight=min_child_weight,
+            subsample=subsample,
+            colsample_bytree=colsample_bytree,
+            reg_alpha=reg_alpha,
+            reg_lambda=reg_lambda,
+            objective="binary:logistic",
+            eval_metric=["error", "logloss"],
+            early_stopping_rounds=BO_EARLY_STOPPING,
+            tree_method="hist",
+            device=ACTIVE_DEVICE,
+            scale_pos_weight=spw,
+            n_jobs=N_JOBS,
+            random_state=SEED + trial.number + 1,
+        )
+
+        clf.fit(X_train, y_train, eval_set=[(X_val, y_val)], verbose=False)
+
+        val_probs = clf.predict_proba(X_val)[:, 1]
+        val_pred = (val_probs >= 0.50).astype(np.int32)
+        val_mcc = float(matthews_corrcoef(y_val, val_pred))
+        val_bal_acc = float(balanced_accuracy_score(y_val, val_pred) * 100.0)
+        val_acc = float(accuracy_score(y_val, val_pred) * 100.0)
+        best_trees = int(getattr(clf, "best_iteration", BO_MAX_TREES - 1) + 1)
+
+        rec = {
+            "trial": trial.number + 1,
+            "val_mcc": round(val_mcc, 5),
+            "val_balanced_acc": round(val_bal_acc, 4),
+            "val_accuracy": round(val_acc, 4),
+            "best_trees": best_trees,
+            "max_depth": max_depth,
+            "learning_rate": round(learning_rate, 6),
+            "subsample": round(subsample, 4),
+            "colsample_bytree": round(colsample_bytree, 4),
+            "min_child_weight": round(min_child_weight, 3),
+            "reg_alpha": round(reg_alpha, 5),
+            "reg_lambda": round(reg_lambda, 5),
+            "pos_weight_boost": round(pos_weight_boost, 3),
+            "elapsed_sec": round(time.time() - t_trial, 2),
+        }
+        trial_logs.append(rec)
+        logger.info(
+            "[Optuna Trial %2d/%d] Val MCC: %.4f | BalAcc: %.2f%% | Acc: %.2f%% | depth=%d | lr=%.4f | pw=%.2f | trees=%d (%.1fs)",
+            rec["trial"], n_trials, val_mcc, val_bal_acc, val_acc, max_depth,
+            learning_rate, pos_weight_boost, best_trees, rec["elapsed_sec"],
+        )
+        del clf
+        return val_mcc
+
+    study.optimize(objective, n_trials=n_trials, timeout=timeout_sec)
+
+    best_raw = dict(study.best_trial.params)
+    best_params = {
+        "max_depth": int(best_raw["max_depth"]),
+        "learning_rate": float(best_raw["learning_rate"]),
+        "subsample": float(best_raw["subsample"]),
+        "colsample_bytree": float(best_raw["colsample_bytree"]),
+        "min_child_weight": float(best_raw["min_child_weight"]),
+        "reg_alpha": float(best_raw["reg_alpha"]),
+        "reg_lambda": float(best_raw["reg_lambda"]),
+        "pos_weight_boost": float(best_raw["pos_weight_boost"]),
+    }
+
+    trials_csv = f"{output_prefix}_optuna_trials.csv"
+    best_json = f"{output_prefix}_optuna_best_params.json"
+    pd.DataFrame(trial_logs).to_csv(trials_csv, index=False)
+
+    summary = {
+        "method": "Optuna TPE Bayesian Optimization",
+        "objective_metric": "val_mcc",
+        "n_trials_requested": n_trials,
+        "n_trials_completed": len(trial_logs),
+        "elapsed_seconds": round(time.time() - t0_opt, 1),
+        "best_trial_number": int(study.best_trial.number + 1),
+        "best_val_mcc": round(float(study.best_trial.value), 5),
+        "best_params": best_params,
+    }
+    with open(best_json, "w") as fp:
+        json.dump(summary, fp, indent=2)
+
+    print("\n" + "=" * 86)
+    print(f"OPTUNA HYPERPARAMETER OPTIMIZATION COMPLETE ({summary['elapsed_seconds']}s)")
+    print("=" * 86)
+    print(f"  Best Trial (#{summary['best_trial_number']})   : Val MCC = {summary['best_val_mcc']:.5f}")
+    for k, v in best_params.items():
+        print(f"  Best {k:<17}: {v:.5f}" if isinstance(v, float) else f"  Best {k:<17}: {v}")
+    print("=" * 86 + "\n")
+    return summary
+
+
+def run_tcn_matched_cv(
+    X_raw_3d: np.ndarray,
+    y_all: np.ndarray,
+    idx_dev: np.ndarray,
+    best_params: Dict,
+    n_splits: int = 5,
+    output_prefix: str = "xgb_pkt16",
+) -> Dict:
+    """
+    Exact same CV split as Packet-TCN:
+    5-Fold StratifiedGroupKFold on Train+Val pool (idx_dev) grouped by (idx_dev // BLOCK_SIZE),
+    fitting the selective packet scaler strictly inside each fold.
+    """
+    logger.info("=" * 85)
+    logger.info("STARTING %d-FOLD STRATIFIED BLOCK-GROUPED CV (Exact TCN CV Split on Train+Val)", n_splits)
+    logger.info("=" * 85)
+
+    groups = idx_dev // BLOCK_SIZE
+    sgkf = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=SPLIT_SEED)
+    records = []
+
+    for fold, (tr_pos, va_pos) in enumerate(sgkf.split(idx_dev, y_all[idx_dev], groups=groups), start=1):
+        t0_fold = time.time()
+        tr_idx, va_idx = idx_dev[tr_pos], idx_dev[va_pos]
+
+        # Leak-free selective scaler fit on fold's real packets only
+        scaler_f = fit_packet_scaler(X_raw_3d[tr_idx])
+        X_ftr = transform_packet_to_tabular(X_raw_3d[tr_idx], scaler_f)
+        X_fva = transform_packet_to_tabular(X_raw_3d[va_idx], scaler_f)
+        y_ftr, y_fva = y_all[tr_idx], y_all[va_idx]
+
+        f_spw = compute_scale_pos_weight(y_ftr, boost_factor=best_params["pos_weight_boost"])
+
+        fold_model = XGBClassifier(
+            n_estimators=N_ESTIMATORS,
+            max_depth=best_params["max_depth"],
+            learning_rate=best_params["learning_rate"],
+            min_child_weight=best_params["min_child_weight"],
+            subsample=best_params["subsample"],
+            colsample_bytree=best_params["colsample_bytree"],
+            reg_alpha=best_params["reg_alpha"],
+            reg_lambda=best_params["reg_lambda"],
+            objective="binary:logistic",
+            eval_metric=["error", "logloss"],
+            early_stopping_rounds=EARLY_STOPPING,
+            tree_method="hist",
+            device=ACTIVE_DEVICE,
+            scale_pos_weight=f_spw,
+            n_jobs=N_JOBS,
+            random_state=SEED + fold,
+        )
+
+        fold_model.fit(X_ftr, y_ftr, eval_set=[(X_fva, y_fva)], verbose=False)
+
+        tr_pred = (fold_model.predict_proba(X_ftr)[:, 1] >= 0.50).astype(np.int32)
+        va_pred = (fold_model.predict_proba(X_fva)[:, 1] >= 0.50).astype(np.int32)
+
+        train_acc = accuracy_score(y_ftr, tr_pred) * 100.0
+        val_acc = accuracy_score(y_fva, va_pred) * 100.0
+        bal_acc = balanced_accuracy_score(y_fva, va_pred) * 100.0
+        mcc = matthews_corrcoef(y_fva, va_pred)
+
+        tn, fp, fn, tp = confusion_matrix(y_fva, va_pred, labels=[0, 1]).ravel()
+        tpr = (tp / (tp + fn) * 100.0) if (tp + fn) > 0 else 0.0
+        fpr = (fp / (fp + tn) * 100.0) if (fp + tn) > 0 else 0.0
+        prec = (tp / (tp + fp) * 100.0) if (tp + fp) > 0 else 0.0
+        f1 = (2 * prec * tpr / (prec + tpr)) if (prec + tpr) > 0 else 0.0
+
+        rec = {
+            "fold": fold,
+            "train_accuracy": round(train_acc, 4),
+            "val_accuracy": round(val_acc, 4),
+            "val_balanced_acc": round(bal_acc, 4),
+            "val_recall_tpr": round(tpr, 4),
+            "val_precision": round(prec, 4),
+            "val_fpr": round(fpr, 4),
+            "val_f1": round(f1, 4),
+            "val_mcc": round(mcc, 4),
+            "best_iteration": int(getattr(fold_model, "best_iteration", N_ESTIMATORS - 1) + 1),
+            "elapsed_sec": round(time.time() - t0_fold, 2),
+        }
+        records.append(rec)
+        logger.info(
+            "Fold %d/%d | TrainAcc: %.2f%% | ValAcc: %.2f%% | BalAcc: %.2f%% | Recall: %.2f%% | FPR: %.3f%% | MCC: %.4f (%.1fs)",
+            fold, n_splits, train_acc, val_acc, bal_acc, tpr, fpr, mcc, rec["elapsed_sec"],
+        )
+        del fold_model, X_ftr, X_fva, y_ftr, y_fva
+        gc.collect()
+
+    df_cv = pd.DataFrame(records)
+    df_cv.to_csv(f"{output_prefix}_cv_results.csv", index=False)
+
+    summary = {
+        "n_folds": n_splits,
+        "mean_train_accuracy": round(float(df_cv["train_accuracy"].mean()), 4),
+        "mean_val_accuracy": round(float(df_cv["val_accuracy"].mean()), 4),
+        "std_val_accuracy": round(float(df_cv["val_accuracy"].std(ddof=1)), 4),
+        "mean_balanced_acc": round(float(df_cv["val_balanced_acc"].mean()), 4),
+        "mean_recall_tpr": round(float(df_cv["val_recall_tpr"].mean()), 4),
+        "mean_fpr": round(float(df_cv["val_fpr"].mean()), 4),
+        "mean_mcc": round(float(df_cv["val_mcc"].mean()), 4),
+        "std_mcc": round(float(df_cv["val_mcc"].std(ddof=1)), 4),
+    }
+    print("\n" + "=" * 86)
+    print(f"{n_splits}-FOLD STRATIFIED BLOCK-GROUPED CV SUMMARY (Train+Val Pool)")
+    print("=" * 86)
+    print(f"  Train Accuracy    : {summary['mean_train_accuracy']:.2f}%")
+    print(f"  Val Accuracy      : {summary['mean_val_accuracy']:.2f}% ± {summary['std_val_accuracy']:.2f}%")
+    print(f"  Balanced Accuracy : {summary['mean_balanced_acc']:.2f}%")
+    print(f"  Recall (TPR)      : {summary['mean_recall_tpr']:.2f}%")
+    print(f"  False Alarm (FPR) : {summary['mean_fpr']:.3f}%")
+    print(f"  MCC               : {summary['mean_mcc']:.4f} ± {summary['std_mcc']:.4f}")
+    print("=" * 86 + "\n")
+    return summary
+
+
+def tune_decision_threshold(y_val: np.ndarray, y_val_prob: np.ndarray, metric: str = "mcc") -> Tuple[float, pd.DataFrame]:
+    best_tau, best_score = 0.50, -1.0
+    rows = []
+    for tau in np.arange(MIN_THRESHOLD, MAX_THRESHOLD + 0.005, 0.01):
+        preds = (y_val_prob >= tau).astype(np.int32)
+        tn, fp, fn, tp = confusion_matrix(y_val, preds, labels=[0, 1]).ravel()
+        acc = (tp + tn) / len(y_val) * 100.0
+        rec = tp / max(1, tp + fn) * 100.0
+        prec = tp / max(1, tp + fp) * 100.0
+        tnr = tn / max(1, tn + fp) * 100.0
+        fpr = 100.0 - tnr
+        bal_acc = (rec + tnr) / 2.0
+        f1 = (2 * prec * rec / (prec + rec)) if (prec + rec) > 0 else 0.0
+        f2 = (5 * prec * rec / (4 * prec + rec)) if (4 * prec + rec) > 0 else 0.0
+        mcc = matthews_corrcoef(y_val, preds)
+
+        rows.append({
+            "tau": round(float(tau), 2), "accuracy": round(acc, 3), "recall": round(rec, 2),
+            "precision": round(prec, 2), "fpr": round(fpr, 3), "f1": round(f1, 2),
+            "f2": round(f2, 2), "balanced_acc": round(bal_acc, 2), "mcc": round(mcc, 4),
+            "fp": int(fp), "fn": int(fn),
+        })
+        score_map = {"mcc": mcc, "balanced_acc": bal_acc, "f1": f1, "f2": f2, "accuracy": acc}
+        if score_map[metric] > best_score:
+            best_score, best_tau = score_map[metric], float(tau)
+
+    logger.info("Validation Threshold Sweep Complete: Optimal Tau* = %.2f (Metric %s = %.4f)", best_tau, metric, best_score)
+    return best_tau, pd.DataFrame(rows)
+
+
+def evaluate_binary(y_true: np.ndarray, y_pred: np.ndarray, eval_time_sec: float, threshold: float, prefix: str) -> Dict:
+    tn, fp, fn, tp = confusion_matrix(y_true, y_pred, labels=[0, 1]).ravel()
+    total = len(y_true)
+    acc = (tp + tn) / total * 100.0
+    tpr = tp / max(1, tp + fn) * 100.0
+    tnr = tn / max(1, tn + fp) * 100.0
+    fpr = 100.0 - tnr
+    fnr = 100.0 - tpr
+    prec = tp / max(1, tp + fp) * 100.0
+    bal_acc = (tpr + tnr) / 2.0
+    f1 = (2 * prec * tpr / (prec + tpr)) if (prec + tpr) > 0 else 0.0
+    f2 = (5 * prec * tpr / (4 * prec + tpr)) if (4 * prec + tpr) > 0 else 0.0
+    mcc = matthews_corrcoef(y_true, y_pred)
+
+    pd.DataFrame([[tn, fp], [fn, tp]], index=CLASS_NAMES, columns=CLASS_NAMES).to_csv(f"{prefix}_confusion_matrix.csv")
+
+    metrics = {
+        "threshold": float(threshold),
+        "test_samples": int(total),
+        "accuracy": round(float(acc), 4),
+        "attack_detection_rate_tpr": round(float(tpr), 4),
+        "miss_rate_fnr": round(float(fnr), 4),
+        "specificity_tnr": round(float(tnr), 4),
+        "false_alarm_rate_fpr": round(float(fpr), 4),
+        "precision": round(float(prec), 4),
+        "f1_score": round(float(f1), 4),
+        "f2_score": round(float(f2), 4),
+        "balanced_accuracy": round(float(bal_acc), 4),
+        "matthews_correlation_coefficient_mcc": round(float(mcc), 4),
+        "true_positives_tp": int(tp),
+        "true_negatives_tn": int(tn),
+        "false_positives_fp": int(fp),
+        "false_negatives_fn": int(fn),
+        "avg_latency_us": round(float((eval_time_sec / total) * 1e6), 3),
+        "throughput_fps": round(float(total / max(1e-6, eval_time_sec)), 1),
+    }
+    with open(f"{prefix}_evaluation_metrics.json", "w") as fp_json:
+        json.dump(metrics, fp_json, indent=2)
+    return metrics
+
+
+# =============================================================================
+# 3. Main Execution Pipeline
+# =============================================================================
+X_raw_3d, y_all = load_packet_npz_dataset(NPZ_DIR)
+idx_train, idx_val, idx_test = make_block_indices(
+    len(y_all), BLOCK_SIZE, TRAIN_RATIO, VAL_RATIO, SPLIT_SEED, y_all
+)
+logger.info("Block Split | train=%d | val=%d | test=%d", len(idx_train), len(idx_val), len(idx_test))
+
+feature_names = build_tabular_feature_names()
+
+# 3A. Fit selective scaler on Train split & extract 146 tabular features
+scaler = fit_packet_scaler(X_raw_3d[idx_train])
+joblib.dump(scaler, SCALER_SAVE_PATH)
+
+X_train = transform_packet_to_tabular(X_raw_3d[idx_train], scaler)
+X_val = transform_packet_to_tabular(X_raw_3d[idx_val], scaler)
+X_test = transform_packet_to_tabular(X_raw_3d[idx_test], scaler)
+y_train, y_val, y_test = y_all[idx_train], y_all[idx_val], y_all[idx_test]
+
+# 3B. Optuna HPO (Train vs Val ONLY)
+best_params = {
+    "max_depth": 8, "learning_rate": 0.10, "subsample": 0.85, "colsample_bytree": 0.85,
+    "min_child_weight": 2.0, "reg_alpha": 1e-3, "reg_lambda": 1.0, "pos_weight_boost": 1.0,
+}
+optuna_summary = None
+if USE_OPTUNA:
+    optuna_summary = run_optuna_xgb(
+        X_train=X_train, y_train=y_train, X_val=X_val, y_val=y_val,
+        n_trials=OPTUNA_TRIALS, timeout_sec=OPTUNA_TIMEOUT_SEC, output_prefix=OUTPUT_PREFIX,
+    )
+    best_params = optuna_summary["best_params"]
+
+# 3C. 5-Fold Stratified Block-Grouped CV on Train+Val Pool (Exact TCN CV Match)
+cv_summary = None
+if USE_CROSS_VALIDATION:
+    idx_dev = np.sort(np.concatenate([idx_train, idx_val]))
+    cv_summary = run_tcn_matched_cv(
+        X_raw_3d=X_raw_3d, y_all=y_all, idx_dev=idx_dev,
+        best_params=best_params, n_splits=CV_FOLDS, output_prefix=OUTPUT_PREFIX,
+    )
+
+del X_raw_3d, y_all
+gc.collect()
+
+# 3D. Train Final XGBoost Model with Optuna Params
+spw_final = compute_scale_pos_weight(y_train, boost_factor=best_params["pos_weight_boost"])
+model = XGBClassifier(
+    n_estimators=N_ESTIMATORS,
+    max_depth=best_params["max_depth"],
+    learning_rate=best_params["learning_rate"],
+    min_child_weight=best_params["min_child_weight"],
+    subsample=best_params["subsample"],
+    colsample_bytree=best_params["colsample_bytree"],
+    reg_alpha=best_params["reg_alpha"],
+    reg_lambda=best_params["reg_lambda"],
+    objective="binary:logistic",
+    eval_metric=["error", "logloss"],
+    early_stopping_rounds=EARLY_STOPPING,
+    tree_method="hist",
+    device=ACTIVE_DEVICE,
+    scale_pos_weight=spw_final,
+    n_jobs=N_JOBS,
+    random_state=SEED,
+)
+
+logger.info("Training Final Packet-XGBoost on %s (146 features)...", ACTIVE_DEVICE.upper())
+t0_fit = time.time()
+model.fit(X_train, y_train, eval_set=[(X_train, y_train), (X_val, y_val)], verbose=25)
+logger.info("Final fit completed in %.2fs (Best Tree: #%d)",
+            time.time() - t0_fit, getattr(model, "best_iteration", N_ESTIMATORS - 1) + 1)
+
+evals_result = model.evals_result()
+if evals_result:
+    val0, val1 = evals_result["validation_0"], evals_result["validation_1"]
+    history_rows = [
+        {
+            "iteration": i + 1,
+            "train_loss": round(float(val0["logloss"][i]), 5),
+            "val_loss": round(float(val1["logloss"][i]), 5),
+            "train_accuracy": round((1.0 - float(val0["error"][i])) * 100.0, 4),
+            "val_accuracy": round((1.0 - float(val1["error"][i])) * 100.0, 4),
+            "generalization_gap": round(float(val1["logloss"][i] - val0["logloss"][i]), 5),
+        }
+        for i in range(len(val0["logloss"]))
+    ]
+    pd.DataFrame(history_rows).to_csv(f"{OUTPUT_PREFIX}_training_history.csv", index=False)
+
+model.save_model(MODEL_SAVE_PATH)
+pd.DataFrame({
+    "Feature": feature_names[:len(model.feature_importances_)],
+    "Importance_Gain": model.feature_importances_,
+}).sort_values(by="Importance_Gain", ascending=False).to_csv(f"{OUTPUT_PREFIX}_feature_importance.csv", index=False)
+
+# 3E. Threshold Tuning & Blind Test Evaluation
+val_probs = model.predict_proba(X_val)[:, 1]
+best_tau, df_sweep = tune_decision_threshold(y_val, val_probs, metric=TUNE_METRIC)
+df_sweep.to_csv(f"{OUTPUT_PREFIX}_threshold_analysis.csv", index=False)
+
+t0_eval = time.time()
+test_probs = model.predict_proba(X_test)[:, 1]
+eval_time = time.time() - t0_eval
+
+base_metrics = evaluate_binary(y_test, (test_probs >= 0.50).astype(int), eval_time, 0.50, f"{OUTPUT_PREFIX}_default")
+tuned_metrics = evaluate_binary(y_test, (test_probs >= best_tau).astype(int), eval_time, best_tau, OUTPUT_PREFIX)
+
+print("\n" + "=" * 88)
+print(f"FINAL PACKET-XGBOOST TEST RESULTS | Default (tau=0.50) vs Tuned (tau*={best_tau:.3f})")
+print("=" * 88)
+print(f"  Accuracy          : {base_metrics['accuracy']:.2f}%  |  {tuned_metrics['accuracy']:.2f}%")
+print(f"  Recall (TPR)      : {base_metrics['attack_detection_rate_tpr']:.2f}%  |  {tuned_metrics['attack_detection_rate_tpr']:.2f}%")
+print(f"  False Alarm (FPR) : {base_metrics['false_alarm_rate_fpr']:.3f}%  |  {tuned_metrics['false_alarm_rate_fpr']:.3f}%")
+print(f"  Precision (PPV)   : {base_metrics['precision']:.2f}%  |  {tuned_metrics['precision']:.2f}%")
+print(f"  Balanced Accuracy : {base_metrics['balanced_accuracy']:.2f}%  |  {tuned_metrics['balanced_accuracy']:.2f}%")
+print(f"  MCC               : {base_metrics['matthews_correlation_coefficient_mcc']:.4f}  |  {tuned_metrics['matthews_correlation_coefficient_mcc']:.4f}")
+print(f"  TP / TN / FP / FN : {tuned_metrics['true_positives_tp']:,} / {tuned_metrics['true_negatives_tn']:,} / {tuned_metrics['false_positives_fp']:,} / {tuned_metrics['false_negatives_fn']:,}")
+print("=" * 88 + "\n")
+
+# 3F. Save Deployment Config & Bundle
+scaler_params = {
+    "type": "standard_selective",
+    "scaled_raw_channel_indices": [0, 2],
+    "raw_packet_features": PACKET_FEATURES,
+    "tabular_feature_names": feature_names,
+    "mean": [float(v) for v in scaler.mean_],
+    "scale": [float(v) for v in scaler.scale_],
+}
+
+deploy_config = {
+    "model_file": MODEL_SAVE_PATH,
+    "scaler_file": SCALER_SAVE_PATH,
+    "source_dataset": NPZ_DIR,
+    "split_strategy": f"block({BLOCK_SIZE})",
+    "feature_names": feature_names,
+    "class_names": CLASS_NAMES,
+    "optimal_tau": float(best_tau),
+    "optuna_optimization": optuna_summary,
+    "cross_validation_summary": cv_summary,
+    "scaler": scaler_params,
+    "test_metrics": tuned_metrics,
+}
+with open(DEPLOY_CONFIG_JSON, "w") as fp:
+    json.dump(deploy_config, fp, indent=2)
+
+bundle_files = [
+    MODEL_SAVE_PATH, SCALER_SAVE_PATH, DEPLOY_CONFIG_JSON,
+    f"{OUTPUT_PREFIX}_optuna_trials.csv",
+    f"{OUTPUT_PREFIX}_optuna_best_params.json",
+    f"{OUTPUT_PREFIX}_training_history.csv",
+    f"{OUTPUT_PREFIX}_feature_importance.csv",
+    f"{OUTPUT_PREFIX}_threshold_analysis.csv",
+    f"{OUTPUT_PREFIX}_confusion_matrix.csv",
+    f"{OUTPUT_PREFIX}_evaluation_metrics.json",
+    f"{OUTPUT_PREFIX}_default_evaluation_metrics.json",
+    f"{OUTPUT_PREFIX}_cv_results.csv",
+]
+
+with zipfile.ZipFile(DEPLOY_ZIP_PATH, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    for fname in bundle_files:
+        if os.path.exists(fname):
+            zf.write(fname, arcname=os.path.basename(fname))
+logger.info("Created Packet-XGBoost deployment bundle: %s", DEPLOY_ZIP_PATH)
+
+if BACKUP_TO_DRIVE and os.path.exists("/content/drive/MyDrive"):
+    drive_dir = "/content/drive/MyDrive/XGBoost_Packet16_Bundle"
+    os.makedirs(drive_dir, exist_ok=True)
+    for fname in bundle_files + [DEPLOY_ZIP_PATH]:
+        if os.path.exists(fname):
+            shutil.copy2(fname, os.path.join(drive_dir, os.path.basename(fname)))
+    logger.info("Backed up bundle to Google Drive: %s", drive_dir)
+
+if DOWNLOAD_BUNDLE:
+    from google.colab import files
+    files.download(DEPLOY_ZIP_PATH)

@@ -1,0 +1,13 @@
+Attack_Category,Test_Total_Flows,Detected_Flows,Missed_Flows_FN,Detection_Rate_Recall_Pct,Detection_Rate_at_tau_0.50_Pct,Mean_P_attack
+Bot,261,69,192,26.44,34.1,0.3555
+DoS GoldenEye,2008,2008,0,100.0,100.0,0.9916
+DoS Hulk,43423,43244,179,99.59,99.6,0.9885
+DoS Slowhttptest,1295,1273,22,98.3,98.38,0.9555
+DoS slowloris,1411,1300,111,92.13,92.98,0.925
+FTP-Patator,1469,1427,42,97.14,97.21,0.9619
+Heartbleed,2,0,2,0.0,0.0,0.0861
+Infiltration,7,0,7,0.0,0.0,0.0321
+PortScan,29100,28191,909,96.88,98.73,0.945
+SSH-Patator,1133,1068,65,94.26,94.88,0.9316
+Web Attack - Brute Force,266,257,9,96.62,97.37,0.948
+Web Attack - XSS,136,121,15,88.97,89.71,0.8812

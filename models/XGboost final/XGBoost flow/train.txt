@@ -1,0 +1,1276 @@
+import gc
+import json
+import logging
+import os
+import shutil
+import time
+import warnings
+import zipfile
+from typing import Dict, List, Optional, Tuple
+
+import joblib
+import numpy as np
+import optuna
+import pandas as pd
+from sklearn.metrics import (
+    accuracy_score,
+    balanced_accuracy_score,
+    confusion_matrix,
+    precision_recall_fscore_support,
+)
+from sklearn.model_selection import GroupKFold, StratifiedKFold, train_test_split
+from sklearn.neighbors import NearestNeighbors
+from sklearn.preprocessing import LabelEncoder, MinMaxScaler, StandardScaler
+
+import xgboost as xgb
+from xgboost import XGBClassifier
+
+warnings.filterwarnings("ignore")
+optuna.logging.set_verbosity(optuna.logging.WARNING)
+
+for handler in logging.root.handlers[:]:
+    logging.root.removeHandler(handler)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    datefmt="%H:%M:%S",
+)
+logger = logging.getLogger("XGBoost_Optuna_Colab")
+
+# =============================================================================
+# PIPELINE CONFIGURATION (Fixed 120s Dataset + Block Split + Optuna + Group CV)
+# =============================================================================
+MOUNT_DRIVE = False
+BACKUP_TO_DRIVE = True                    # Copies bundle to /content/drive/MyDrive/XGBoost_Deploy_Bundle if mounted
+DOWNLOAD_BUNDLE = False                   # Set True to auto-download xgboost_deploy_bundle.zip
+
+# Paths (Fixed 120s Dataset)
+DATA_FILE = "/content/11_21_15_5_dataset_fixed120s.csv"
+MODEL_SAVE_PATH = "xgboost_model.json"
+SCALER_SAVE_PATH = "xgboost_scaler.joblib"
+DEPLOY_CONFIG_JSON = "xgboost_deploy_config.json"
+DEPLOY_ZIP_PATH = "xgboost_deploy_bundle.zip"
+OUTPUT_PREFIX = "xgboost"
+
+# Task & Dataset Settings
+TASK = "binary"                           # Options: "binary", "multiclass"
+TARGET_COL = "is_attack"                  # Options: "is_attack", "label", "Label"
+SPLIT_STRATEGY = "block"                  # "block" (matches TCN), "stratified", or "chronological"
+BLOCK_SIZE = 2000                         # Contiguous rows per block (matches TCN)
+TRAIN_RATIO = 0.70
+VAL_RATIO = 0.10
+WINDOW_FLOWS = 30                         # Drops first (WINDOW_FLOWS - 1) rows per block to match TCN targets exactly
+SAMPLE_FRACTION = 1.0                     # 1.0 = full dataset
+SCALER_TYPE = "minmax"                    # Options: "minmax", "standard", "none"
+SCALER_QUANTILE_HI = 0.999                # Caps extreme training outliers before MinMax fit
+WINDOW_SECONDS = 120.0
+SEED = 42
+
+# Train-Only Thin Port-Scan Augmentation (never applied to Val/Test)
+AUGMENT_THIN_SCANS = True
+THIN_SCAN_AUG_SAMPLES = 4000
+THIN_SCAN_MIN_PORTS = 25.0
+THIN_SCAN_MAX_PORTS = 350.0
+
+# Optuna Hyperparameter Optimization Settings (Train vs Val ONLY)
+USE_OPTUNA = True
+OPTUNA_TRIALS = 20                        # Total TPE trials
+OPTUNA_TIMEOUT_SEC = None                 # Optional timeout in seconds (e.g., 1800)
+BO_MAX_TREES = 150                        # Max boosting rounds per trial
+BO_EARLY_STOPPING = 20
+
+# Cross-Validation (Block-Grouped K-Fold on Raw Train Split Using Best Optuna Params)
+USE_CROSS_VALIDATION = True
+CV_FOLDS = 5
+
+# Default / Fallback Hyperparameters (Overridden by Optuna when USE_OPTUNA=True)
+N_ESTIMATORS = 200
+MAX_DEPTH = 8
+LR = 0.08
+MIN_CHILD_WEIGHT = 1.0
+EARLY_STOPPING = 25
+L1_REG = 1e-3
+L2_REG = 1.0
+SUBSAMPLE = 0.85
+COLSAMPLE_BYTREE = 0.85
+POS_WEIGHT_BOOST = 2.0
+
+# SMOTE Resampling (Train Split ONLY)
+USE_SMOTE = True                          # Set False to rely purely on scale_pos_weight (faster)
+SMOTE_K_NEIGHBORS = 5
+SMOTE_RATIO = 0.50
+SMOTE_MIN_SAMPLES = 25000
+
+# Validation Threshold Tuning
+TUNE_THRESHOLD = True
+TUNE_METRIC = "balanced_acc"              # Options: "balanced_acc", "f1", "f2", "target_recall"
+TARGET_RECALL = 0.99
+MIN_THRESHOLD = 0.15
+MAX_THRESHOLD = 0.90
+MANUAL_THRESHOLD = None
+
+# Hardware (Unrestricted)
+DEVICE = "auto"                           # Uses Colab GPU (CUDA) if available
+N_JOBS = -1                               # Uses all available CPU cores
+
+
+# =============================================================================
+# 1. Environment Check & Exact 20 Features Specification
+# =============================================================================
+if MOUNT_DRIVE:
+    from google.colab import drive
+    drive.mount("/content/drive")
+
+if DEVICE == "auto":
+    try:
+        import torch
+        ACTIVE_DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+        if ACTIVE_DEVICE == "cuda":
+            print("GPU Device:     ", torch.cuda.get_device_name(0))
+    except Exception:
+        ACTIVE_DEVICE = "cpu"
+else:
+    ACTIVE_DEVICE = DEVICE
+
+print("XGBoost version:", xgb.__version__)
+print("Optuna version: ", getattr(optuna, "__version__", "installed"))
+print("Active device:  ", ACTIVE_DEVICE.upper(), "| CPU Threads: ALL (-1)")
+
+ORIGINAL_15_FEATURES: List[str] = [
+    "Flow Duration",
+    "Total Fwd Packets",
+    "Total Backward Packets",
+    "Total Length of Fwd Packets",
+    "Total Length of Bwd Packets",
+    "Flow Packets/s",
+    "Flow IAT Mean",
+    "Flow IAT Max",
+    "Fwd IAT Min",
+    "Packet Length Std",
+    "SYN Flag Count",
+    "ACK Flag Count",
+    "RST Flag Count",
+    "Init_Win_bytes_forward",
+    "Init_Win_bytes_backward",
+]
+
+CUSTOM_5_FEATURES: List[str] = [
+    "Inter_Flow_Time_Delta",
+    "Flow_Frequency_Window",
+    "Unique_Dst_Ports_Window",
+    "Bytes_Per_Packet_Ratio",
+    "SYN_ACK_Ratio",
+]
+
+FEATURES_20: List[str] = ORIGINAL_15_FEATURES + CUSTOM_5_FEATURES
+
+NON_NEGATIVE_FEATURES = {
+    "Flow Duration",
+    "Total Fwd Packets",
+    "Total Backward Packets",
+    "Total Length of Fwd Packets",
+    "Total Length of Bwd Packets",
+    "Flow Packets/s",
+    "Flow IAT Mean",
+    "Flow IAT Max",
+    "Fwd IAT Min",
+    "Packet Length Std",
+    "SYN Flag Count",
+    "ACK Flag Count",
+    "RST Flag Count",
+    "Init_Win_bytes_forward",
+    "Inter_Flow_Time_Delta",
+    "Flow_Frequency_Window",
+    "Unique_Dst_Ports_Window",
+    "Bytes_Per_Packet_Ratio",
+    "SYN_ACK_Ratio",
+}
+
+
+def filter_valid_labels(
+    X: np.ndarray,
+    y: np.ndarray,
+    task: str,
+    label_name: str,
+    groups: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]:
+    """Drop non-binary / sentinel labels (e.g., int32 INT32_MIN) before SMOTE, Optuna, or CV."""
+    y_arr = np.asarray(y)
+    if task == "binary":
+        valid = np.isin(y_arr, [0, 1])
+    else:
+        valid = np.isfinite(y_arr) & (y_arr >= 0)
+
+    if not np.all(valid):
+        dropped = int((~valid).sum())
+        logger.warning("Dropping %d invalid %s rows (unique before: %s)", dropped, label_name, np.unique(y_arr)[:10])
+        X = X[valid]
+        y_arr = y_arr[valid].astype(np.int32)
+        if groups is not None:
+            groups = groups[valid]
+    else:
+        y_arr = y_arr.astype(np.int32)
+    return X, y_arr, groups
+
+
+def sanitize_and_clip_for_scaler(
+    X_tr: np.ndarray,
+    X_va: np.ndarray,
+    X_te: np.ndarray,
+    feature_names: List[str],
+    q_hi: float = 0.999,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, List[float], List[float]]:
+    """Remove CICIDS negative sentinels and fit-safe upper bounds from train only."""
+    X_tr_c = X_tr.astype(np.float32, copy=True)
+    X_va_c = X_va.astype(np.float32, copy=True)
+    X_te_c = X_te.astype(np.float32, copy=True)
+
+    lo_bounds: List[float] = []
+    hi_bounds: List[float] = []
+
+    for j, name in enumerate(feature_names):
+        col_tr = np.nan_to_num(X_tr_c[:, j], nan=0.0, posinf=0.0, neginf=0.0)
+        col_va = np.nan_to_num(X_va_c[:, j], nan=0.0, posinf=0.0, neginf=0.0)
+        col_te = np.nan_to_num(X_te_c[:, j], nan=0.0, posinf=0.0, neginf=0.0)
+
+        if name in NON_NEGATIVE_FEATURES:
+            lo = 0.0
+            col_tr = np.maximum(col_tr, 0.0)
+            col_va = np.maximum(col_va, 0.0)
+            col_te = np.maximum(col_te, 0.0)
+        else:
+            lo = -1.0
+            col_tr = np.maximum(col_tr, -1.0)
+            col_va = np.maximum(col_va, -1.0)
+            col_te = np.maximum(col_te, -1.0)
+
+        if name == "SYN_ACK_Ratio":
+            hi = 1.0
+        elif name in {"Init_Win_bytes_forward", "Init_Win_bytes_backward"}:
+            hi = 65535.0
+        else:
+            hi = float(np.quantile(col_tr, q_hi)) if len(col_tr) > 0 else 1.0
+            raw_max = float(np.max(col_tr)) if len(col_tr) > 0 else 1.0
+            if not np.isfinite(hi) or hi <= lo:
+                hi = raw_max if raw_max > lo else lo + 1.0
+
+        X_tr_c[:, j] = np.clip(col_tr, lo, hi)
+        X_va_c[:, j] = np.clip(col_va, lo, hi)
+        X_te_c[:, j] = np.clip(col_te, lo, hi)
+        lo_bounds.append(lo)
+        hi_bounds.append(hi)
+
+    return X_tr_c, X_va_c, X_te_c, lo_bounds, hi_bounds
+
+
+def augment_thin_portscan_train(
+    X_train: np.ndarray,
+    y_train: np.ndarray,
+    feature_names: List[str],
+    n_samples: int = 4000,
+    min_ports: float = 25.0,
+    max_ports: float = 350.0,
+    seed: int = 42,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Inject synthetic 1-2 packet TCP connect/close scan rows strictly into train."""
+    if n_samples <= 0:
+        return X_train, y_train
+
+    rng = np.random.default_rng(seed)
+    idx = {name: i for i, name in enumerate(feature_names)}
+    aug = np.zeros((n_samples, len(feature_names)), dtype=np.float32)
+
+    dur = rng.uniform(50.0, 500.0, n_samples).astype(np.float32)
+    bwd_pkts = rng.integers(0, 2, n_samples).astype(np.float32)
+    ports = rng.uniform(min_ports, max_ports, n_samples).astype(np.float32)
+    freq = np.maximum(ports, ports + rng.integers(0, 60, n_samples)).astype(np.float32)
+
+    def set_col(name: str, values: np.ndarray) -> None:
+        if name in idx:
+            aug[:, idx[name]] = values.astype(np.float32)
+
+    set_col("Flow Duration", dur)
+    set_col("Total Fwd Packets", np.ones(n_samples, dtype=np.float32))
+    set_col("Total Backward Packets", bwd_pkts)
+    set_col("Total Length of Fwd Packets", np.zeros(n_samples, dtype=np.float32))
+    set_col("Total Length of Bwd Packets", np.zeros(n_samples, dtype=np.float32))
+    set_col("Flow Packets/s", (1.0 + bwd_pkts) / np.maximum(dur / 1e6, 1e-6))
+    set_col("Flow IAT Mean", dur)
+    set_col("Flow IAT Max", dur)
+    set_col("Fwd IAT Min", np.zeros(n_samples, dtype=np.float32))
+    set_col("Packet Length Std", np.zeros(n_samples, dtype=np.float32))
+    set_col("SYN Flag Count", np.ones(n_samples, dtype=np.float32))
+    set_col("ACK Flag Count", np.minimum(1.0, bwd_pkts))
+    set_col("RST Flag Count", rng.integers(0, 2, n_samples).astype(np.float32))
+    set_col("Init_Win_bytes_forward", np.full(n_samples, 65535.0, dtype=np.float32))
+    set_col("Init_Win_bytes_backward", np.where(bwd_pkts > 0, 64240.0, -1.0))
+    set_col("Inter_Flow_Time_Delta", rng.uniform(0.0001, 0.5, n_samples).astype(np.float32))
+    set_col("Flow_Frequency_Window", freq)
+    set_col("Unique_Dst_Ports_Window", ports)
+    set_col("Bytes_Per_Packet_Ratio", np.zeros(n_samples, dtype=np.float32))
+    set_col("SYN_ACK_Ratio", np.where(bwd_pkts > 0, 0.5, 1.0))
+
+    y_aug = np.ones(n_samples, dtype=y_train.dtype)
+    return np.vstack([X_train, aug]), np.concatenate([y_train, y_aug])
+
+
+def extract_scaler_params(scaler, scaler_type: str, feature_names: List[str]) -> Optional[Dict]:
+    if scaler is None or scaler_type == "none":
+        return None
+    if scaler_type.lower() == "minmax":
+        return {
+            "type": "minmax",
+            "feature_range": [0.0, 1.0],
+            "clip": True,
+            "feature_names": feature_names,
+            "data_min": [float(v) for v in scaler.data_min_],
+            "data_max": [float(v) for v in scaler.data_max_],
+            "scale": [float(v) for v in scaler.scale_],
+            "min": [float(v) for v in scaler.min_],
+            "numpy_formula": "np.clip(x * scale + min, 0.0, 1.0)",
+        }
+    return {
+        "type": "standard",
+        "clip": False,
+        "feature_names": feature_names,
+        "mean": [float(v) for v in scaler.mean_],
+        "scale": [float(v) for v in scaler.scale_],
+        "numpy_formula": "(x - mean) / scale",
+    }
+
+
+def make_block_indices(
+    n: int,
+    block: int,
+    train_ratio: float,
+    val_ratio: float,
+    window: int,
+    seed: int,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Assign whole contiguous blocks to train/val/test (matches TCN split exactly)."""
+    nb = (n + block - 1) // block
+    perm = np.random.default_rng(seed).permutation(nb)
+    n_tr = int(nb * train_ratio)
+    n_va = int(nb * val_ratio)
+    role = np.empty(nb, dtype=np.int8)
+    role[perm[:n_tr]] = 0
+    role[perm[n_tr : n_tr + n_va]] = 1
+    role[perm[n_tr + n_va :]] = 2
+
+    rows = np.arange(n)
+    block_of = rows // block
+    valid = (rows % block) >= (window - 1) if window > 1 else np.ones(n, dtype=bool)
+    r = role[block_of]
+    return rows[(r == 0) & valid], rows[(r == 1) & valid], rows[(r == 2) & valid]
+
+
+# =============================================================================
+# 2. High-Speed Native SMOTE (All CPU Cores)
+# =============================================================================
+class NativeSMOTE:
+    """Vectorized SMOTE using all available CPU cores (n_jobs=-1)."""
+
+    def __init__(self, k_neighbors: int = 5, random_state: int = 42, n_jobs: int = -1):
+        self.k_neighbors = k_neighbors
+        self.random_state = random_state
+        self.n_jobs = n_jobs
+
+    def fit_resample(
+        self,
+        X: np.ndarray,
+        y: np.ndarray,
+        smote_ratio: float = 0.5,
+        target_min_samples: int = 25000,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        rng = np.random.RandomState(self.random_state)
+        classes, class_counts = np.unique(y, return_counts=True)
+        max_count = max(class_counts)
+        num_classes = len(classes)
+
+        X_resampled = [X]
+        y_resampled = [y]
+
+        for cls_id, count in zip(classes, class_counts):
+            if num_classes == 2:
+                desired = max(count, int(max_count * smote_ratio)) if count < max_count else count
+            else:
+                desired = max(count, min(max_count, target_min_samples))
+
+            num_to_generate = desired - count
+            if num_to_generate <= 0:
+                continue
+
+            X_cls = X[y == cls_id]
+            n_cls = len(X_cls)
+
+            if n_cls < 2:
+                idx_rep = rng.choice(n_cls, num_to_generate, replace=True)
+                X_resampled.append(X_cls[idx_rep])
+                y_resampled.append(np.full(num_to_generate, cls_id, dtype=y.dtype))
+                continue
+
+            k = min(self.k_neighbors, n_cls - 1)
+            fit_size = min(n_cls, 20000)
+            fit_idx = rng.choice(n_cls, fit_size, replace=False) if n_cls > fit_size else np.arange(n_cls)
+            X_fit = X_cls[fit_idx]
+
+            nn = NearestNeighbors(n_neighbors=k + 1, algorithm="auto", n_jobs=self.n_jobs)
+            nn.fit(X_fit)
+            _, indices = nn.kneighbors(X_cls)
+
+            base_indices = rng.choice(n_cls, size=num_to_generate, replace=True)
+            neighbor_cols = rng.randint(1, k + 1, size=num_to_generate)
+            neighbor_indices = indices[base_indices, neighbor_cols]
+
+            diffs = X_fit[neighbor_indices] - X_cls[base_indices]
+            gaps = rng.uniform(0.0, 1.0, size=(num_to_generate, X.shape[1])).astype(np.float32)
+            synthetic_samples = X_cls[base_indices] + gaps * diffs
+
+            X_resampled.append(synthetic_samples.astype(np.float32))
+            y_resampled.append(np.full(num_to_generate, cls_id, dtype=y.dtype))
+
+        return np.vstack(X_resampled), np.concatenate(y_resampled)
+
+
+# =============================================================================
+# 3. Fast Dataset Loader (Block Split + Scaling Deferred for Leak-Free CV)
+# =============================================================================
+def load_xgboost_dataset(
+    csv_path: str,
+    task: str = "binary",
+    target_col: str = "is_attack",
+    sample_fraction: float = 1.0,
+    seed: int = 42,
+    split_strategy: str = "block",
+    block_size: int = 2000,
+    train_ratio: float = 0.70,
+    val_ratio: float = 0.10,
+    window_flows: int = 30,
+) -> Tuple:
+    if not os.path.exists(csv_path):
+        candidates = [
+            csv_path,
+            "/content/11_21_15_5_dataset_fixed120s.csv",
+            "/content/drive/MyDrive/11_21_15_5_dataset_fixed120s.csv",
+            "11_21_15_5_dataset_fixed120s.csv",
+        ]
+        found = False
+        for cand in candidates:
+            if os.path.exists(cand):
+                logger.info("Using detected dataset file: '%s'", cand)
+                csv_path = cand
+                found = True
+                break
+        if not found:
+            raise FileNotFoundError(f"Dataset CSV '{csv_path}' not found.")
+
+    t0 = time.time()
+    logger.info("Loading XGBoost Dataset from: %s", csv_path)
+    header_cols = [c.strip() for c in pd.read_csv(csv_path, nrows=1).columns]
+    target_names = {"is_attack", "label", "Label"}
+
+    feature_names = FEATURES_20 if all(c in header_cols for c in FEATURES_20) else [
+        c for c in header_cols if c not in target_names and c not in {"Source IP", "Destination Port", "Timestamp"}
+    ][:20]
+
+    usecols = set(feature_names) | target_names
+    df = pd.read_csv(csv_path, usecols=lambda c: c.strip() in usecols, low_memory=False)
+    df.columns = df.columns.str.strip()
+    logger.info("Loaded CSV with shape %s in %.2fs", df.shape, time.time() - t0)
+
+    if target_col in df.columns:
+        chosen_target = target_col
+    elif "is_attack" in df.columns and task == "binary":
+        chosen_target = "is_attack"
+    elif "label" in df.columns:
+        chosen_target = "label"
+    elif "Label" in df.columns:
+        chosen_target = "Label"
+    else:
+        raise KeyError("Dataset must contain an 'is_attack', 'label', or 'Label' column!")
+
+    for col in feature_names:
+        df[col] = (
+            pd.to_numeric(df[col], errors="coerce")
+            .replace([np.inf, -np.inf], np.nan)
+            .fillna(0.0)
+            .astype(np.float32)
+        )
+
+    X = df[feature_names].to_numpy(dtype=np.float32, copy=True)
+
+    if "Label" in df.columns:
+        multi_labels = df["Label"].astype(str).str.strip().to_numpy()
+    elif "label" in df.columns:
+        multi_labels = df["label"].astype(str).str.strip().to_numpy()
+    else:
+        multi_labels = df[chosen_target].astype(str).str.strip().to_numpy()
+
+    if chosen_target == "is_attack" or task == "binary":
+        if "is_attack" in df.columns:
+            s_atk = pd.to_numeric(df["is_attack"], errors="coerce")
+            y = np.where(
+                s_atk.notna(),
+                (s_atk.fillna(0) != 0).astype(np.int32),
+                np.where(np.char.upper(multi_labels.astype(str)) == "BENIGN", 0, 1).astype(np.int32),
+            ).astype(np.int32)
+        else:
+            y = np.where(np.char.upper(multi_labels.astype(str)) == "BENIGN", 0, 1).astype(np.int32)
+        class_names = ["BENIGN", "ATTACK"]
+    else:
+        le = LabelEncoder()
+        y = le.fit_transform(multi_labels).astype(np.int32)
+        class_names = list(le.classes_)
+
+    if split_strategy == "block":
+        logger.info(
+            "Using Contiguous Block Split (block=%d, window=%d, %.0f%%/%.0f%%/%.0f%%, Seed: %d)...",
+            block_size, window_flows, train_ratio * 100, val_ratio * 100, (1 - train_ratio - val_ratio) * 100, seed,
+        )
+        train_indices, val_indices, test_indices = make_block_indices(
+            n=len(y), block=block_size, train_ratio=train_ratio, val_ratio=val_ratio, window=window_flows, seed=seed
+        )
+        train_groups = train_indices // block_size
+    elif split_strategy == "stratified":
+        logger.info("Using Stratified Multi-Class Split (70%% Train / 10%% Val / 20%% Test, Seed: %d)...", seed)
+        indices = np.arange(len(df))
+        idx_train, idx_temp, _, y_temp = train_test_split(
+            indices, multi_labels, test_size=0.30, stratify=multi_labels, random_state=seed
+        )
+        idx_val, idx_test = train_test_split(
+            idx_temp, test_size=0.66667, stratify=y_temp, random_state=seed
+        )
+        train_indices = np.sort(idx_train)
+        val_indices = np.sort(idx_val)
+        test_indices = np.sort(idx_test)
+        train_groups = None
+    else:
+        logger.info("Using Chronological Multi-Class Quotas (70%% Train / 10%% Val / 20%% Test)...")
+        train_indices, val_indices, test_indices = [], [], []
+        for cls in np.unique(multi_labels):
+            cls_idx = np.where(multi_labels == cls)[0]
+            n_cls = len(cls_idx)
+            n_tr, n_va = int(n_cls * 0.70), int(n_cls * 0.10)
+            train_indices.extend(cls_idx[:n_tr])
+            val_indices.extend(cls_idx[n_tr : n_tr + n_va])
+            test_indices.extend(cls_idx[n_tr + n_va :])
+        train_indices = np.sort(np.array(train_indices))
+        val_indices = np.sort(np.array(val_indices))
+        test_indices = np.sort(np.array(test_indices))
+        train_groups = None
+
+    X_train, y_train = X[train_indices], y[train_indices]
+    X_val, y_val = X[val_indices], y[val_indices]
+    X_test, y_test = X[test_indices], y[test_indices]
+    test_attack_names = multi_labels[test_indices]
+
+    del df, X, y, train_indices, val_indices, test_indices
+    gc.collect()
+
+    if sample_fraction < 1.0:
+        rng = np.random.RandomState(seed)
+        idx_tr = np.sort(rng.choice(len(X_train), int(len(X_train) * sample_fraction), replace=False))
+        idx_va = np.sort(rng.choice(len(X_val), int(len(X_val) * sample_fraction), replace=False))
+        idx_te = np.sort(rng.choice(len(X_test), int(len(X_test) * sample_fraction), replace=False))
+        X_train, y_train = X_train[idx_tr], y_train[idx_tr]
+        X_val, y_val = X_val[idx_va], y_val[idx_va]
+        X_test, y_test = X_test[idx_te], y_test[idx_te]
+        test_attack_names = test_attack_names[idx_te]
+        if train_groups is not None:
+            train_groups = train_groups[idx_tr]
+
+    logger.info(
+        "Dataset Split: %d Train | %d Val | %d Test | Classes: %s",
+        len(X_train), len(X_val), len(X_test), class_names,
+    )
+    return (
+        X_train, y_train, X_val, y_val, X_test, y_test,
+        class_names, feature_names, test_attack_names, train_groups, csv_path,
+    )
+
+
+# =============================================================================
+# 4. Class Weights, Optuna Hyperparameter Optimization, CV & Evaluation
+# =============================================================================
+def compute_class_weights(y: np.ndarray, task: str, boost_factor: float = 2.0) -> Tuple[float, Optional[np.ndarray]]:
+    classes, counts = np.unique(y, return_counts=True)
+    count_dict = dict(zip(classes, counts))
+    if task == "binary":
+        neg_count = count_dict.get(0, 1)
+        pos_count = count_dict.get(1, 1)
+        scale_pos_weight = (float(neg_count / pos_count) if pos_count > 0 else 1.0) * boost_factor
+        return scale_pos_weight, None
+    total, k = len(y), len(classes)
+    cw_map = {cls: total / (k * count) for cls, count in count_dict.items()}
+    return 1.0, np.array([cw_map[label] for label in y], dtype=np.float32)
+
+
+def run_optuna_xgb(
+    X_train_prepared: np.ndarray,
+    y_train_prepared: np.ndarray,
+    X_val_scaled: np.ndarray,
+    y_val: np.ndarray,
+    task: str = "binary",
+    n_trials: int = 20,
+    timeout_sec: Optional[int] = None,
+    output_prefix: str = "xgboost",
+) -> Dict:
+    logger.info("=" * 80)
+    logger.info("STARTING OPTUNA HYPERPARAMETER OPTIMIZATION (%d Trials)", n_trials)
+    logger.info("=" * 80)
+
+    t0_opt = time.time()
+    trial_logs = []
+
+    objective_name = "binary:logistic" if task == "binary" else "multi:softprob"
+    eval_metric = ["error", "logloss"] if task == "binary" else ["merror", "mlogloss"]
+
+    sampler = optuna.samplers.TPESampler(seed=SEED)
+    study = optuna.create_study(direction="maximize", sampler=sampler, study_name="XGBoost_HPO")
+
+    def objective(trial: optuna.Trial) -> float:
+        t_trial = time.time()
+        max_depth = trial.suggest_int("max_depth", 4, 12)
+        learning_rate = trial.suggest_float("learning_rate", 0.01, 0.25, log=True)
+        subsample = trial.suggest_float("subsample", 0.60, 1.00, step=0.05)
+        colsample_bytree = trial.suggest_float("colsample_bytree", 0.60, 1.00, step=0.05)
+        min_child_weight = trial.suggest_float("min_child_weight", 1.0, 20.0, log=True)
+        reg_alpha = trial.suggest_float("reg_alpha", 1e-4, 5.0, log=True)
+        reg_lambda = trial.suggest_float("reg_lambda", 0.1, 10.0, log=True)
+        pos_weight_boost = trial.suggest_float("pos_weight_boost", 0.5, 3.0, step=0.1)
+
+        spw, sw = compute_class_weights(y_train_prepared, task, boost_factor=pos_weight_boost)
+
+        clf = XGBClassifier(
+            n_estimators=BO_MAX_TREES,
+            max_depth=max_depth,
+            learning_rate=learning_rate,
+            min_child_weight=min_child_weight,
+            subsample=subsample,
+            colsample_bytree=colsample_bytree,
+            reg_alpha=reg_alpha,
+            reg_lambda=reg_lambda,
+            objective=objective_name,
+            eval_metric=eval_metric,
+            early_stopping_rounds=BO_EARLY_STOPPING,
+            tree_method="hist",
+            device=ACTIVE_DEVICE,
+            scale_pos_weight=spw if task == "binary" else 1.0,
+            n_jobs=N_JOBS,
+            random_state=SEED + trial.number + 1,
+        )
+
+        clf.fit(
+            X_train_prepared,
+            y_train_prepared,
+            sample_weight=sw if task == "multiclass" else None,
+            eval_set=[(X_val_scaled, y_val)],
+            verbose=False,
+        )
+
+        val_probs = clf.predict_proba(X_val_scaled)
+        val_pred = (val_probs[:, 1] >= 0.50).astype(np.int32) if task == "binary" else np.argmax(val_probs, axis=1)
+        val_bal_acc = float(balanced_accuracy_score(y_val, val_pred) * 100.0)
+        val_acc = float(accuracy_score(y_val, val_pred) * 100.0)
+        best_trees = int(getattr(clf, "best_iteration", BO_MAX_TREES - 1) + 1)
+
+        rec = {
+            "trial": trial.number + 1,
+            "val_balanced_acc": round(val_bal_acc, 4),
+            "val_accuracy": round(val_acc, 4),
+            "best_trees": best_trees,
+            "max_depth": max_depth,
+            "learning_rate": round(learning_rate, 6),
+            "subsample": round(subsample, 4),
+            "colsample_bytree": round(colsample_bytree, 4),
+            "min_child_weight": round(min_child_weight, 3),
+            "reg_alpha": round(reg_alpha, 5),
+            "reg_lambda": round(reg_lambda, 5),
+            "pos_weight_boost": round(pos_weight_boost, 3),
+            "elapsed_sec": round(time.time() - t_trial, 2),
+        }
+        trial_logs.append(rec)
+        logger.info(
+            "[Optuna Trial %2d/%d] Val BalAcc: %.2f%% | Acc: %.2f%% | depth=%d | lr=%.4f | mcw=%.1f | pw=%.2f | trees=%d (%.1fs)",
+            rec["trial"], n_trials, val_bal_acc, val_acc, max_depth,
+            learning_rate, min_child_weight, pos_weight_boost, best_trees, rec["elapsed_sec"],
+        )
+
+        del clf
+        return val_bal_acc
+
+    study.optimize(objective, n_trials=n_trials, timeout=timeout_sec)
+
+    best_raw = dict(study.best_trial.params)
+    best_params = {
+        "max_depth": int(best_raw["max_depth"]),
+        "learning_rate": float(best_raw["learning_rate"]),
+        "subsample": float(best_raw["subsample"]),
+        "colsample_bytree": float(best_raw["colsample_bytree"]),
+        "min_child_weight": float(best_raw["min_child_weight"]),
+        "reg_alpha": float(best_raw["reg_alpha"]),
+        "reg_lambda": float(best_raw["reg_lambda"]),
+        "pos_weight_boost": float(best_raw["pos_weight_boost"]),
+    }
+
+    trials_csv = f"{output_prefix}_optuna_trials.csv"
+    best_json = f"{output_prefix}_optuna_best_params.json"
+    pd.DataFrame(trial_logs).to_csv(trials_csv, index=False)
+
+    summary = {
+        "method": "Optuna TPE Bayesian Optimization",
+        "n_trials_requested": n_trials,
+        "n_trials_completed": len(trial_logs),
+        "elapsed_seconds": round(time.time() - t0_opt, 1),
+        "best_trial_number": int(study.best_trial.number + 1),
+        "best_val_balanced_acc": round(float(study.best_trial.value), 4),
+        "best_params": best_params,
+    }
+    with open(best_json, "w") as fp:
+        json.dump(summary, fp, indent=2)
+
+    print("\n" + "=" * 86)
+    print(f"OPTUNA HYPERPARAMETER OPTIMIZATION COMPLETE ({summary['elapsed_seconds']}s)")
+    print("=" * 86)
+    print(f"  Best Trial (#{summary['best_trial_number']})   : Val BalAcc = {summary['best_val_balanced_acc']:.2f}%")
+    for k, v in best_params.items():
+        print(f"  Best {k:<17}: {v:.5f}" if isinstance(v, float) else f"  Best {k:<17}: {v}")
+    print(f"  Saved Trials CSV      : {trials_csv}")
+    print("=" * 86 + "\n")
+    return summary
+
+
+def run_cross_validation(
+    X: np.ndarray,
+    y: np.ndarray,
+    class_names: List[str],
+    feature_names: List[str],
+    task: str,
+    best_params: Dict,
+    groups: Optional[np.ndarray] = None,
+    n_splits: int = 5,
+    seed: int = 42,
+    output_prefix: str = "xgboost",
+) -> pd.DataFrame:
+    """Leak-free Block-Grouped K-Fold CV with per-fold sanitization & scaling."""
+    if groups is not None and len(np.unique(groups)) >= n_splits:
+        cv = GroupKFold(n_splits=n_splits)
+        split_iter = cv.split(X, y, groups=groups)
+        cv_label = f"{n_splits}-Fold Block-Grouped CV"
+    else:
+        cv = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+        split_iter = cv.split(X, y)
+        cv_label = f"{n_splits}-Fold Stratified CV"
+
+    records = []
+    logger.info("=" * 75)
+    logger.info("Starting %s with Optuna-Optimized Hyperparameters", cv_label)
+    logger.info("=" * 75)
+
+    for fold, (train_idx, valid_idx) in enumerate(split_iter, start=1):
+        t0_fold = time.time()
+        X_ftr, X_fva = X[train_idx], X[valid_idx]
+        y_ftr, y_fva = y[train_idx], y[valid_idx]
+
+        if AUGMENT_THIN_SCANS and task == "binary":
+            X_ftr, y_ftr = augment_thin_portscan_train(
+                X_ftr, y_ftr, feature_names,
+                n_samples=THIN_SCAN_AUG_SAMPLES,
+                min_ports=THIN_SCAN_MIN_PORTS,
+                max_ports=THIN_SCAN_MAX_PORTS,
+                seed=seed + fold,
+            )
+
+        X_ftr, X_fva, _, _, _ = sanitize_and_clip_for_scaler(
+            X_ftr, X_fva, X_fva, feature_names, q_hi=SCALER_QUANTILE_HI
+        )
+
+        if SCALER_TYPE == "minmax":
+            f_scaler = MinMaxScaler(clip=True)
+            X_ftr = f_scaler.fit_transform(X_ftr).astype(np.float32)
+            X_fva = f_scaler.transform(X_fva).astype(np.float32)
+        elif SCALER_TYPE == "standard":
+            f_scaler = StandardScaler()
+            X_ftr = f_scaler.fit_transform(X_ftr).astype(np.float32)
+            X_fva = f_scaler.transform(X_fva).astype(np.float32)
+
+        if USE_SMOTE:
+            f_smote = NativeSMOTE(k_neighbors=SMOTE_K_NEIGHBORS, random_state=seed + fold, n_jobs=N_JOBS)
+            X_ftr, y_ftr = f_smote.fit_resample(
+                X_ftr, y_ftr, smote_ratio=SMOTE_RATIO, target_min_samples=SMOTE_MIN_SAMPLES
+            )
+
+        f_spw, f_sw = compute_class_weights(y_ftr, task, boost_factor=best_params["pos_weight_boost"])
+
+        fold_model = XGBClassifier(
+            n_estimators=N_ESTIMATORS,
+            max_depth=best_params["max_depth"],
+            learning_rate=best_params["learning_rate"],
+            min_child_weight=best_params["min_child_weight"],
+            subsample=best_params["subsample"],
+            colsample_bytree=best_params["colsample_bytree"],
+            reg_alpha=best_params["reg_alpha"],
+            reg_lambda=best_params["reg_lambda"],
+            objective="binary:logistic" if task == "binary" else "multi:softprob",
+            eval_metric=["error", "logloss"] if task == "binary" else ["merror", "mlogloss"],
+            early_stopping_rounds=EARLY_STOPPING,
+            tree_method="hist",
+            device=ACTIVE_DEVICE,
+            scale_pos_weight=f_spw if task == "binary" else 1.0,
+            n_jobs=N_JOBS,
+            random_state=seed + fold,
+        )
+
+        fold_model.fit(
+            X_ftr, y_ftr,
+            sample_weight=f_sw if task == "multiclass" else None,
+            eval_set=[(X_fva, y_fva)],
+            verbose=False,
+        )
+
+        tr_probs = fold_model.predict_proba(X_ftr)
+        tr_pred = (tr_probs[:, 1] >= 0.50).astype(np.int32) if task == "binary" else np.argmax(tr_probs, axis=1)
+        train_acc = accuracy_score(y_ftr, tr_pred) * 100.0
+
+        va_probs = fold_model.predict_proba(X_fva)
+        if task == "binary":
+            va_pred = (va_probs[:, 1] >= 0.50).astype(np.int32)
+            atk_t, atk_p = (y_fva != 0), (va_pred != 0)
+            fp = int(np.sum(~atk_t & atk_p))
+            tn = int(np.sum(~atk_t & ~atk_p))
+            fpr = (fp / (fp + tn) * 100.0) if (fp + tn) else 0.0
+        else:
+            va_pred = np.argmax(va_probs, axis=1)
+            cm = confusion_matrix(y_fva, va_pred, labels=list(range(len(class_names))))
+            fpr = float(np.mean([
+                (cm[:, i].sum() - cm[i, i]) / max(1, cm.sum() - cm[i, :].sum()) * 100.0
+                for i in range(len(class_names))
+            ]))
+
+        prec, rec, f1, _ = precision_recall_fscore_support(y_fva, va_pred, average="weighted", zero_division=0)
+        val_acc = accuracy_score(y_fva, va_pred) * 100.0
+        bal_acc = balanced_accuracy_score(y_fva, va_pred) * 100.0
+
+        record = {
+            "Fold": fold,
+            "Train Accuracy (%)": round(train_acc, 4),
+            "Accuracy (%)": round(val_acc, 4),
+            "Precision (%)": round(prec * 100.0, 4),
+            "Recall (%)": round(rec * 100.0, 4),
+            "F1-Score (%)": round(f1 * 100.0, 4),
+            "Balanced Accuracy (%)": round(bal_acc, 4),
+            "FPR (%)": round(fpr, 4),
+            "Best Iteration": int(getattr(fold_model, "best_iteration", N_ESTIMATORS - 1) + 1),
+            "Duration (seconds)": round(time.time() - t0_fold, 2),
+        }
+        records.append(record)
+        logger.info(
+            "Fold %d/%d | TrainAcc: %.2f%% | ValAcc: %.2f%% | BalAcc: %.2f%% | Recall: %.2f%% | FPR: %.2f%% (%.1fs)",
+            fold, n_splits, train_acc, val_acc, bal_acc, rec * 100.0, fpr, record["Duration (seconds)"],
+        )
+        del fold_model, X_ftr, X_fva, y_ftr, y_fva
+        gc.collect()
+
+    results = pd.DataFrame(records)
+    metric_cols = [
+        "Train Accuracy (%)", "Accuracy (%)", "Precision (%)",
+        "Recall (%)", "F1-Score (%)", "Balanced Accuracy (%)", "FPR (%)",
+    ]
+    summary = pd.DataFrame([
+        {"Fold": "Mean", **{col: round(float(results[col].mean()), 4) for col in metric_cols}},
+        {"Fold": "Std", **{col: round(float(results[col].std(ddof=1)), 4) if n_splits > 1 else 0.0 for col in metric_cols}},
+    ])
+    results.to_csv(f"{output_prefix}_cross_validation_folds.csv", index=False)
+    summary.to_csv(f"{output_prefix}_cross_validation_summary.csv", index=False)
+    return results
+
+
+def tune_decision_threshold(
+    y_val_true: np.ndarray,
+    y_val_proba: np.ndarray,
+    metric_goal: str = "balanced_acc",
+    target_recall: float = 0.99,
+    min_threshold: float = 0.15,
+    max_threshold: float = 0.90,
+    step: float = 0.01,
+    benign_idx: int = 0,
+) -> Tuple[float, pd.DataFrame]:
+    probs = y_val_proba[:, 1] if (y_val_proba.ndim > 1 and y_val_proba.shape[1] == 2) else (
+        1.0 - y_val_proba[:, benign_idx] if y_val_proba.ndim > 1 else y_val_proba
+    )
+    binary_true = (y_val_true != benign_idx).astype(int)
+    thresholds = np.arange(min_threshold, max_threshold + step / 2, step)
+    sweep_records = []
+    best_tau, best_score = 0.50, -1.0
+
+    for tau in thresholds:
+        preds = (probs >= tau).astype(int)
+        tp = int(((preds == 1) & (binary_true == 1)).sum())
+        tn = int(((preds == 0) & (binary_true == 0)).sum())
+        fp = int(((preds == 1) & (binary_true == 0)).sum())
+        fn = int(((preds == 0) & (binary_true == 1)).sum())
+
+        recall = (tp / (tp + fn)) if (tp + fn) > 0 else 0.0
+        precision = (tp / (tp + fp)) if (tp + fp) > 0 else 0.0
+        fpr = (fp / (fp + tn)) if (fp + tn) > 0 else 0.0
+        tnr = (tn / (tn + fp)) if (tn + fp) > 0 else 0.0
+        balanced_acc = (recall + tnr) / 2.0
+        f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0
+        f2 = (5 * precision * recall / (4 * precision + recall)) if (4 * precision + recall) > 0 else 0.0
+
+        sweep_records.append({
+            "threshold": round(float(tau), 4),
+            "recall": round(recall * 100, 2),
+            "precision": round(precision * 100, 2),
+            "f1_score": round(f1 * 100, 2),
+            "f2_score": round(f2 * 100, 2),
+            "fpr": round(fpr * 100, 2),
+            "balanced_acc": round(balanced_acc * 100, 2),
+            "tp": tp, "tn": tn, "fp": fp, "fn": fn,
+        })
+
+        if metric_goal == "f1" and f1 > best_score:
+            best_score, best_tau = f1, float(tau)
+        elif metric_goal == "f2" and f2 > best_score:
+            best_score, best_tau = f2, float(tau)
+        elif metric_goal == "target_recall" and recall >= target_recall and tau > best_tau:
+            best_score, best_tau = recall, float(tau)
+        elif metric_goal == "balanced_acc" and balanced_acc > best_score:
+            best_score, best_tau = balanced_acc, float(tau)
+
+    logger.info("Optimal Threshold (tau*): %.4f (Metric: %s)", best_tau, metric_goal)
+    return best_tau, pd.DataFrame(sweep_records)
+
+
+def evaluate_cybersecurity(
+    y_true: np.ndarray,
+    y_pred: np.ndarray,
+    class_names: List[str],
+    eval_time_sec: float,
+    threshold: float = 0.50,
+    output_prefix: str = "xgboost",
+) -> Dict:
+    total_samples = len(y_true)
+    accuracy = (y_pred == y_true).mean() * 100.0
+    cm = confusion_matrix(y_true, y_pred, labels=list(range(len(class_names))))
+    _, _, f1_weight, _ = precision_recall_fscore_support(y_true, y_pred, average="weighted", zero_division=0)
+
+    benign_idx = class_names.index("BENIGN") if "BENIGN" in class_names else 0
+    pred_is_attack = (y_pred != benign_idx)
+    true_is_attack = (y_true != benign_idx)
+
+    tp = int((pred_is_attack & true_is_attack).sum())
+    tn = int((~pred_is_attack & ~true_is_attack).sum())
+    fp = int((pred_is_attack & ~true_is_attack).sum())
+    fn = int((~pred_is_attack & true_is_attack).sum())
+
+    tpr = (tp / (tp + fn) * 100.0) if (tp + fn) > 0 else 0.0
+    tnr = (tn / (tn + fp) * 100.0) if (tn + fp) > 0 else 0.0
+    fpr = (fp / (fp + tn) * 100.0) if (fp + tn) > 0 else 0.0
+    fnr = (fn / (fn + tp) * 100.0) if (fn + tp) > 0 else 0.0
+    prec = (tp / (tp + fp) * 100.0) if (tp + fp) > 0 else 0.0
+    balanced_acc = (tpr + tnr) / 2.0
+    f2 = (5 * prec * tpr / (4 * prec + tpr)) if (4 * prec + tpr) > 0 else 0.0
+    denom = np.sqrt(float(tp + fp) * float(tp + fn) * float(tn + fp) * float(tn + fn))
+    mcc = ((tp * tn) - (fp * fn)) / denom if denom > 0 else 0.0
+
+    pd.DataFrame(cm, index=class_names, columns=class_names).to_csv(f"{output_prefix}_confusion_matrix.csv")
+
+    metrics = {
+        "threshold": float(threshold),
+        "test_samples": int(total_samples),
+        "accuracy": float(accuracy),
+        "attack_detection_rate_tpr": float(tpr),
+        "miss_rate_fnr": float(fnr),
+        "specificity_tnr": float(tnr),
+        "false_alarm_rate_fpr": float(fpr),
+        "precision": float(prec),
+        "f1_score": float(f1_weight * 100),
+        "f2_score": float(f2),
+        "balanced_accuracy": float(balanced_acc),
+        "matthews_correlation_coefficient_mcc": float(mcc),
+        "true_positives_tp": tp,
+        "true_negatives_tn": tn,
+        "false_positives_fp": fp,
+        "false_negatives_fn": fn,
+        "avg_latency_us": float((eval_time_sec / total_samples) * 1e6) if total_samples > 0 else 0.0,
+        "throughput_fps": float(total_samples / eval_time_sec) if eval_time_sec > 0 else 0.0,
+    }
+    with open(f"{output_prefix}_evaluation_metrics.json", "w") as fp_json:
+        json.dump(metrics, fp_json, indent=2)
+    return metrics
+
+
+# =============================================================================
+# 5. Run Full Pipeline (Augment Train -> Guard Labels -> Scale -> SMOTE -> HPO)
+# =============================================================================
+(
+    X_train_raw, y_train_raw, X_val_raw, y_val, X_test_raw, y_test,
+    class_names, feature_names, test_attack_names, train_groups, resolved_csv,
+) = load_xgboost_dataset(
+    csv_path=DATA_FILE,
+    task=TASK,
+    target_col=TARGET_COL,
+    sample_fraction=SAMPLE_FRACTION,
+    seed=SEED,
+    split_strategy=SPLIT_STRATEGY,
+    block_size=BLOCK_SIZE,
+    train_ratio=TRAIN_RATIO,
+    val_ratio=VAL_RATIO,
+    window_flows=WINDOW_FLOWS,
+)
+
+X_train_raw, y_train_raw, train_groups = filter_valid_labels(X_train_raw, y_train_raw, TASK, "y_train_raw", train_groups)
+X_val_raw, y_val, _ = filter_valid_labels(X_val_raw, y_val, TASK, "y_val")
+X_test_raw, y_test, _ = filter_valid_labels(X_test_raw, y_test, TASK, "y_test")
+
+if AUGMENT_THIN_SCANS and TASK == "binary":
+    X_train_raw, y_train_raw = augment_thin_portscan_train(
+        X_train_raw, y_train_raw, feature_names,
+        n_samples=THIN_SCAN_AUG_SAMPLES,
+        min_ports=THIN_SCAN_MIN_PORTS,
+        max_ports=THIN_SCAN_MAX_PORTS,
+        seed=SEED,
+    )
+    if train_groups is not None:
+        aug_group = int(train_groups.max()) + 1 if len(train_groups) > 0 else 0
+        train_groups = np.concatenate([train_groups, np.full(THIN_SCAN_AUG_SAMPLES, aug_group, dtype=train_groups.dtype)])
+    logger.info("[AUGMENT] Added %d thin scan rows to Train only -> %d rows", THIN_SCAN_AUG_SAMPLES, len(X_train_raw))
+
+X_train_clean, X_val_clean, X_test_clean, lo_bounds, hi_bounds = sanitize_and_clip_for_scaler(
+    X_train_raw, X_val_raw, X_test_raw, feature_names, q_hi=SCALER_QUANTILE_HI
+)
+
+final_scaler = None
+if SCALER_TYPE in ("minmax", "standard"):
+    final_scaler = MinMaxScaler(clip=True) if SCALER_TYPE == "minmax" else StandardScaler()
+    X_train_scaled = final_scaler.fit_transform(X_train_clean).astype(np.float32)
+    X_val = final_scaler.transform(X_val_clean).astype(np.float32)
+    X_test = final_scaler.transform(X_test_clean).astype(np.float32)
+    joblib.dump(final_scaler, SCALER_SAVE_PATH)
+    logger.info("Saved fitted %s scaler to: %s", SCALER_TYPE.upper(), SCALER_SAVE_PATH)
+else:
+    X_train_scaled, X_val, X_test = X_train_clean.copy(), X_val_clean.copy(), X_test_clean.copy()
+
+X_train, y_train = X_train_scaled, y_train_raw
+if USE_SMOTE:
+    t0_sm = time.time()
+    smote = NativeSMOTE(k_neighbors=SMOTE_K_NEIGHBORS, random_state=SEED, n_jobs=N_JOBS)
+    X_train, y_train = smote.fit_resample(
+        X_train_scaled, y_train_raw, smote_ratio=SMOTE_RATIO, target_min_samples=SMOTE_MIN_SAMPLES
+    )
+    logger.info("[SMOTE] Resampled Train: %d -> %d in %.2fs", len(X_train_scaled), len(X_train), time.time() - t0_sm)
+
+X_train, y_train, _ = filter_valid_labels(X_train, y_train, TASK, "y_train_smote")
+
+best_params = {
+    "max_depth": MAX_DEPTH,
+    "learning_rate": LR,
+    "subsample": SUBSAMPLE,
+    "colsample_bytree": COLSAMPLE_BYTREE,
+    "min_child_weight": MIN_CHILD_WEIGHT,
+    "reg_alpha": L1_REG,
+    "reg_lambda": L2_REG,
+    "pos_weight_boost": POS_WEIGHT_BOOST,
+}
+optuna_summary = None
+if USE_OPTUNA:
+    optuna_summary = run_optuna_xgb(
+        X_train_prepared=X_train,
+        y_train_prepared=y_train,
+        X_val_scaled=X_val,
+        y_val=y_val,
+        task=TASK,
+        n_trials=OPTUNA_TRIALS,
+        timeout_sec=OPTUNA_TIMEOUT_SEC,
+        output_prefix=OUTPUT_PREFIX,
+    )
+    best_params = optuna_summary["best_params"]
+
+if USE_CROSS_VALIDATION:
+    run_cross_validation(
+        X=X_train_raw,
+        y=y_train_raw,
+        class_names=class_names,
+        feature_names=feature_names,
+        task=TASK,
+        best_params=best_params,
+        groups=train_groups,
+        n_splits=CV_FOLDS,
+        seed=SEED,
+        output_prefix=OUTPUT_PREFIX,
+    )
+
+del X_train_raw, y_train_raw, X_val_raw, X_test_raw, X_train_clean, X_val_clean, X_test_clean, X_train_scaled, train_groups
+gc.collect()
+
+scale_pos_weight, sample_weights = compute_class_weights(y_train, TASK, boost_factor=best_params["pos_weight_boost"])
+
+model = XGBClassifier(
+    n_estimators=N_ESTIMATORS,
+    max_depth=best_params["max_depth"],
+    learning_rate=best_params["learning_rate"],
+    min_child_weight=best_params["min_child_weight"],
+    subsample=best_params["subsample"],
+    colsample_bytree=best_params["colsample_bytree"],
+    reg_alpha=best_params["reg_alpha"],
+    reg_lambda=best_params["reg_lambda"],
+    objective="binary:logistic" if TASK == "binary" else "multi:softprob",
+    eval_metric=["error", "logloss"] if TASK == "binary" else ["merror", "mlogloss"],
+    early_stopping_rounds=EARLY_STOPPING,
+    tree_method="hist",
+    device=ACTIVE_DEVICE,
+    scale_pos_weight=scale_pos_weight if TASK == "binary" else 1.0,
+    n_jobs=N_JOBS,
+    random_state=SEED,
+)
+
+logger.info("Training Final XGBoost with Optuna Params on %s...", ACTIVE_DEVICE.upper())
+t0_fit = time.time()
+model.fit(
+    X_train, y_train,
+    sample_weight=sample_weights if TASK == "multiclass" else None,
+    eval_set=[(X_train, y_train), (X_val, y_val)],
+    verbose=15,
+)
+logger.info("Final fit completed in %.2fs (Best Tree: #%d)",
+            time.time() - t0_fit, getattr(model, "best_iteration", N_ESTIMATORS - 1) + 1)
+
+evals_result = model.evals_result()
+if evals_result:
+    val0, val1 = evals_result["validation_0"], evals_result["validation_1"]
+    p_loss = "logloss" if "logloss" in val0 else "mlogloss"
+    p_err = "error" if "error" in val0 else "merror"
+    history_rows = [
+        {
+            "iteration": i + 1,
+            "train_loss": round(float(val0[p_loss][i]), 5),
+            "val_loss": round(float(val1[p_loss][i]), 5),
+            "train_accuracy": round((1.0 - float(val0[p_err][i])) * 100.0, 2),
+            "val_accuracy": round((1.0 - float(val1[p_err][i])) * 100.0, 2),
+            "generalization_gap": round(float(val1[p_loss][i] - val0[p_loss][i]), 5),
+        }
+        for i in range(len(val0[p_loss]))
+    ]
+    pd.DataFrame(history_rows).to_csv(f"{OUTPUT_PREFIX}_training_history.csv", index=False)
+
+model.save_model(MODEL_SAVE_PATH)
+pd.DataFrame({
+    "Feature": feature_names[:len(model.feature_importances_)],
+    "Importance_Gain": model.feature_importances_,
+}).sort_values(by="Importance_Gain", ascending=False).to_csv(f"{OUTPUT_PREFIX}_feature_importance.csv", index=False)
+
+benign_idx = class_names.index("BENIGN") if "BENIGN" in class_names else 0
+val_probs = model.predict_proba(X_val)
+if MANUAL_THRESHOLD is not None:
+    best_tau = MANUAL_THRESHOLD
+elif TUNE_THRESHOLD:
+    best_tau, df_sweep = tune_decision_threshold(
+        y_val, val_probs, metric_goal=TUNE_METRIC, target_recall=TARGET_RECALL,
+        min_threshold=MIN_THRESHOLD, max_threshold=MAX_THRESHOLD, benign_idx=benign_idx,
+    )
+    df_sweep.to_csv(f"{OUTPUT_PREFIX}_threshold_analysis.csv", index=False)
+else:
+    best_tau = 0.50
+
+t0_eval = time.time()
+test_probs = model.predict_proba(X_test)
+eval_time = time.time() - t0_eval
+
+if TASK == "binary":
+    y_pred_default = (test_probs[:, 1] >= 0.50).astype(int)
+    y_pred_tuned = (test_probs[:, 1] >= best_tau).astype(int)
+else:
+    y_pred_default = np.argmax(test_probs, axis=1)
+    y_pred_tuned = y_pred_default.copy()
+    attack_probs = 1.0 - test_probs[:, benign_idx]
+    boosted = (attack_probs >= best_tau) & (y_pred_default == benign_idx)
+    if np.any(boosted):
+        tmp = test_probs.copy()
+        tmp[:, benign_idx] = -1.0
+        y_pred_tuned[boosted] = np.argmax(tmp[boosted], axis=1)
+
+base_metrics = evaluate_cybersecurity(y_test, y_pred_default, class_names, eval_time, 0.50, f"{OUTPUT_PREFIX}_default_threshold")
+tuned_metrics = evaluate_cybersecurity(y_test, y_pred_tuned, class_names, eval_time, best_tau, OUTPUT_PREFIX)
+
+print("\n" + "=" * 90)
+print(f"TEST RESULTS | Default (tau=0.50) vs Tuned (tau*={best_tau:.3f})")
+print("=" * 90)
+print(f"  Accuracy          : {base_metrics['accuracy']:.2f}%  |  {tuned_metrics['accuracy']:.2f}%")
+print(f"  Recall (TPR)      : {base_metrics['attack_detection_rate_tpr']:.2f}%  |  {tuned_metrics['attack_detection_rate_tpr']:.2f}%")
+print(f"  False Alarm (FPR) : {base_metrics['false_alarm_rate_fpr']:.2f}%  |  {tuned_metrics['false_alarm_rate_fpr']:.2f}%")
+print(f"  Balanced Accuracy : {base_metrics['balanced_accuracy']:.2f}%  |  {tuned_metrics['balanced_accuracy']:.2f}%")
+print(f"  Precision (PPV)   : {base_metrics['precision']:.2f}%  |  {tuned_metrics['precision']:.2f}%")
+print(f"  MCC               : {base_metrics['matthews_correlation_coefficient_mcc']:.4f}  |  {tuned_metrics['matthews_correlation_coefficient_mcc']:.4f}")
+print("=" * 90)
+
+if test_attack_names is not None and len(test_attack_names) == len(y_test):
+    attack_records = []
+    for atk in sorted([c for c in np.unique(test_attack_names) if c.upper() != "BENIGN"]):
+        mask = (test_attack_names == atk)
+        tot = int(mask.sum())
+        if tot == 0:
+            continue
+        fn = int(((y_pred_tuned == benign_idx) & mask).sum())
+        attack_records.append({
+            "Attack_Category": atk, "Test_Total_Flows": tot,
+            "Detected_Flows": tot - fn, "Missed_Flows_FN": fn,
+            "Detection_Rate_Recall_Pct": round((tot - fn) / tot * 100.0, 2),
+        })
+    pd.DataFrame(attack_records).to_csv(f"{OUTPUT_PREFIX}_per_attack_metrics.csv", index=False)
+
+deploy_config = {
+    "model_file": MODEL_SAVE_PATH,
+    "scaler_file": SCALER_SAVE_PATH if final_scaler is not None else None,
+    "source_dataset": os.path.basename(resolved_csv),
+    "split_strategy": f"block({BLOCK_SIZE})" if SPLIT_STRATEGY == "block" else SPLIT_STRATEGY,
+    "feature_names": feature_names,
+    "class_names": class_names,
+    "optimal_tau": float(best_tau),
+    "window_seconds": WINDOW_SECONDS,
+    "scaler_quantile_hi": SCALER_QUANTILE_HI,
+    "thin_scan_augmentation": {
+        "enabled": AUGMENT_THIN_SCANS,
+        "samples": THIN_SCAN_AUG_SAMPLES if AUGMENT_THIN_SCANS else 0,
+        "min_ports": THIN_SCAN_MIN_PORTS,
+        "max_ports": THIN_SCAN_MAX_PORTS,
+    },
+    "optuna_optimization": optuna_summary,
+    "scaler": extract_scaler_params(final_scaler, SCALER_TYPE, feature_names),
+    "test_metrics": tuned_metrics,
+}
+with open(DEPLOY_CONFIG_JSON, "w") as fp:
+    json.dump(deploy_config, fp, indent=2)
+
+bundle_files = [
+    MODEL_SAVE_PATH, SCALER_SAVE_PATH, DEPLOY_CONFIG_JSON,
+    f"{OUTPUT_PREFIX}_optuna_trials.csv",
+    f"{OUTPUT_PREFIX}_optuna_best_params.json",
+    f"{OUTPUT_PREFIX}_training_history.csv",
+    f"{OUTPUT_PREFIX}_feature_importance.csv",
+    f"{OUTPUT_PREFIX}_threshold_analysis.csv",
+    f"{OUTPUT_PREFIX}_confusion_matrix.csv",
+    f"{OUTPUT_PREFIX}_per_attack_metrics.csv",
+    f"{OUTPUT_PREFIX}_evaluation_metrics.json",
+    f"{OUTPUT_PREFIX}_cross_validation_folds.csv",
+    f"{OUTPUT_PREFIX}_cross_validation_summary.csv",
+]
+
+with zipfile.ZipFile(DEPLOY_ZIP_PATH, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    for fname in bundle_files:
+        if os.path.exists(fname):
+            zf.write(fname, arcname=os.path.basename(fname))
+logger.info("Created deployment bundle: %s", DEPLOY_ZIP_PATH)
+
+if BACKUP_TO_DRIVE and os.path.exists("/content/drive/MyDrive"):
+    drive_dir = "/content/drive/MyDrive/XGBoost_Deploy_Bundle"
+    os.makedirs(drive_dir, exist_ok=True)
+    for fname in bundle_files + [DEPLOY_ZIP_PATH]:
+        if os.path.exists(fname):
+            shutil.copy2(fname, os.path.join(drive_dir, os.path.basename(fname)))
+    logger.info("Backed up deployment bundle to Google Drive: %s", drive_dir)
+
+if DOWNLOAD_BUNDLE:
+    from google.colab import files
+    files.download(DEPLOY_ZIP_PATH)

@@ -1,0 +1,18 @@
+{
+  "method": "Optuna TPE Bayesian Optimization",
+  "n_trials_requested": 20,
+  "n_trials_completed": 20,
+  "elapsed_seconds": 156.8,
+  "best_trial_number": 20,
+  "best_val_balanced_acc": 99.951,
+  "best_params": {
+    "max_depth": 6,
+    "learning_rate": 0.22093931586013382,
+    "subsample": 0.75,
+    "colsample_bytree": 0.85,
+    "min_child_weight": 1.3524545946313011,
+    "reg_alpha": 0.0005989048485647511,
+    "reg_lambda": 0.8276379644954504,
+    "pos_weight_boost": 2.5
+  }
+}

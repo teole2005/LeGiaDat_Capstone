@@ -1,0 +1,604 @@
+import gc
+import inspect
+import json
+import logging
+import os
+import shutil
+import time
+import warnings
+import zipfile
+from typing import Dict, List, Optional, Tuple
+
+import joblib
+import numpy as np
+import pandas as pd
+from sklearn.model_selection import StratifiedGroupKFold
+from sklearn.preprocessing import StandardScaler
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import DataLoader, TensorDataset
+
+warnings.filterwarnings("ignore")
+
+for handler in logging.root.handlers[:]:
+    logging.root.removeHandler(handler)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    datefmt="%H:%M:%S",
+)
+logger = logging.getLogger("TCN_Packet16_Deploy")
+
+# =============================================================================
+# CONFIGURATION
+# =============================================================================
+MOUNT_DRIVE = False
+BACKUP_TO_DRIVE = True
+DOWNLOAD_BUNDLE = False
+
+NPZ_DIR = "/content/cicids_pkt16"
+MAX_RUNTIME_SECONDS: Optional[int] = 9000
+TARGET_MAX_LOSS_GAP = 0.02
+TARGET_MAX_ACC_GAP = 0.5
+
+MODEL_SAVE_PATH = "tcn_pkt16_model.pt"
+ONNX_SAVE_PATH = "tcn_pkt16_model.onnx"
+SCALER_SAVE_PATH = "tcn_pkt16_scaler.joblib"
+DEPLOY_CONFIG_JSON = "tcn_pkt16_deploy_config.json"
+HISTORY_CSV = "tcn_pkt16_history.csv"
+CV_RESULTS_CSV = "tcn_pkt16_cv_results.csv"
+CV_HISTORY_CSV = "tcn_pkt16_cv_history.csv"
+METRICS_JSON = "tcn_pkt16_run_metrics.json"
+DEPLOY_ZIP_PATH = "tcn_pkt16_deploy_bundle.zip"
+EXPORT_ONNX = True
+
+# Split settings (contiguous blocks prevent same-attack burst leakage)
+BLOCK_SIZE = 250
+TRAIN_RATIO = 0.70
+VAL_RATIO = 0.10
+
+# Model / training hyperparameters
+CHANNELS = [32, 64, 64]
+KERNEL_SIZE = 3
+HEAD_TYPE = "pool"          # IMPORTANT: "pool" avoids reading zero-padding on <16-pkt flows
+DROPOUT = 0.25
+LR = 0.0008
+WEIGHT_DECAY = 0.02
+BATCH_SIZE = 512
+EPOCHS = 12
+CV_FOLDS = 5
+CV_EPOCHS = EPOCHS
+MAX_PKTS = 16
+NUM_FEATS = 8
+LABEL_SMOOTHING = 0.02
+JITTER_STD = 0.02
+TUNE_METRIC = "mcc"
+TARGET_RECALL = 98.0
+SEED = 42
+SPLIT_SEED = 42
+TRAIN_EVAL_SUBSET: Optional[int] = 300_000
+
+PACKET_FEATURES: List[str] = [
+    "log1p_pkt_len", "direction", "log1p_iat_us",
+    "flag_syn", "flag_ack", "flag_fin", "flag_rst", "flag_psh",
+]
+CLASS_NAMES = ["BENIGN", "ATTACK"]
+
+RUN_START_TIME = time.time()
+torch.manual_seed(SEED)
+np.random.seed(SEED)
+if torch.cuda.is_available():
+    torch.cuda.manual_seed_all(SEED)
+    torch.backends.cudnn.benchmark = True
+
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+logger.info("Using device: %s", device)
+
+
+# =============================================================================
+# 1. Load .npz Packet Tensors & Block-Stratified Split
+# =============================================================================
+def load_packet_npz_dataset(npz_dir: str) -> Tuple[np.ndarray, np.ndarray]:
+    order = ["monday.npz", "tuesday.npz", "wednesday.npz", "thursday.npz", "friday.npz"]
+    X_list, y_list = [], []
+    for fname in order:
+        fpath = os.path.join(npz_dir, fname)
+        if not os.path.exists(fpath):
+            continue
+        data = np.load(fpath)
+        X_day = data["X"].astype(np.float32)
+        y_day = data["y"].astype(np.int64)
+        X_list.append(X_day)
+        y_list.append(y_day)
+        logger.info("Loaded %-15s | flows=%9,d | attacks=%8,d | benign=%9,d",
+                    fname, len(y_day), int(y_day.sum()), int((y_day == 0).sum()))
+
+    if not X_list:
+        raise FileNotFoundError(f"No .npz files found in {npz_dir}")
+
+    X_all = np.concatenate(X_list, axis=0)
+    y_all = np.concatenate(y_list, axis=0)
+    logger.info("Total Dataset: X=%s, y=%s, Attack Ratio=%.2f%%",
+                X_all.shape, y_all.shape, y_all.mean() * 100.0)
+    return X_all, y_all
+
+
+def make_block_indices(
+    n: int, block: int, train_ratio: float, val_ratio: float, seed: int, y_all: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Assign contiguous flow blocks to train/val/test stratified by attack presence."""
+    nb = (n + block - 1) // block
+    rows = np.arange(n)
+    block_of = rows // block
+
+    block_class = np.zeros(nb, dtype=np.int64)
+    for b in range(nb):
+        seg = y_all[b * block : min(n, (b + 1) * block)]
+        block_class[b] = 1 if seg.mean() >= 0.10 else 0
+
+    rng = np.random.default_rng(seed)
+    role = np.empty(nb, dtype=np.int8)
+    for cls in np.unique(block_class):
+        b_ids = np.where(block_class == cls)[0]
+        rng.shuffle(b_ids)
+        m = len(b_ids)
+        n_tr = max(1, int(round(m * train_ratio)))
+        n_va = max(1, int(round(m * val_ratio))) if m >= 3 else 0
+        if n_tr + n_va > m:
+            n_va = max(0, m - n_tr)
+        role[b_ids[:n_tr]] = 0
+        role[b_ids[n_tr:n_tr + n_va]] = 1
+        role[b_ids[n_tr + n_va:]] = 2
+
+    r = role[block_of]
+    return rows[r == 0], rows[r == 1], rows[r == 2]
+
+
+def fit_packet_scaler(X_train: np.ndarray) -> StandardScaler:
+    """Fit StandardScaler only on real (non-padded) packets across continuous features (cols 0 and 2)."""
+    scaler = StandardScaler()
+    # A real packet always has direction != 0.0 (col 1 is +1.0 or -1.0; padding is 0.0)
+    valid_mask = X_train[:, :, 1] != 0.0
+    real_pkts = X_train[valid_mask][:, [0, 2]]  # log1p_pkt_len, log1p_iat_us
+    scaler.fit(real_pkts)
+    return scaler
+
+
+def transform_packet_tensors(X: np.ndarray, scaler: StandardScaler) -> np.ndarray:
+    """Scale continuous features (cols 0, 2) on non-padded packets while keeping zero-padding = 0.0."""
+    X_out = X.copy()
+    valid_mask = X_out[:, :, 1] != 0.0
+    cont = X_out[valid_mask][:, [0, 2]]
+    X_out[valid_mask, 0] = (cont[:, 0] - scaler.mean_[0]) / scaler.scale_[0]
+    X_out[valid_mask, 2] = (cont[:, 1] - scaler.mean_[1]) / scaler.scale_[1]
+    # Transpose to (N, Channels=8, SeqLen=16) for Conv1d
+    return np.transpose(X_out, (0, 2, 1)).astype(np.float32)
+
+
+def compute_class_weights(y_train: np.ndarray) -> np.ndarray:
+    neg_count = float((y_train == 0).sum())
+    pos_count = float((y_train == 1).sum())
+    pos_weight = min(4.0, max(1.0, (neg_count / pos_count) * 0.75)) if pos_count > 0 else 1.0
+    return np.array([1.0, pos_weight], dtype=np.float32)
+
+
+# =============================================================================
+# 2. TCN Model Architecture
+# =============================================================================
+class Chomp1d(nn.Module):
+    def __init__(self, chomp_size: int):
+        super().__init__()
+        self.chomp_size = chomp_size
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x if self.chomp_size == 0 else x[:, :, :-self.chomp_size].contiguous()
+
+
+class TemporalBlock(nn.Module):
+    def __init__(self, n_inputs, n_outputs, kernel_size, stride, dilation, padding, dropout=0.25):
+        super().__init__()
+        self.conv1 = nn.Conv1d(n_inputs, n_outputs, kernel_size, stride=stride, padding=padding, dilation=dilation)
+        self.chomp1 = Chomp1d(padding)
+        self.bn1 = nn.BatchNorm1d(n_outputs, momentum=0.01)
+        self.act1 = nn.GELU()
+        self.dropout1 = nn.Dropout(dropout)
+
+        self.conv2 = nn.Conv1d(n_outputs, n_outputs, kernel_size, stride=stride, padding=padding, dilation=dilation)
+        self.chomp2 = Chomp1d(padding)
+        self.bn2 = nn.BatchNorm1d(n_outputs, momentum=0.01)
+        self.act2 = nn.GELU()
+        self.dropout2 = nn.Dropout(dropout)
+
+        self.net = nn.Sequential(
+            self.conv1, self.chomp1, self.bn1, self.act1, self.dropout1,
+            self.conv2, self.chomp2, self.bn2, self.act2, self.dropout2,
+        )
+        self.downsample = nn.Conv1d(n_inputs, n_outputs, 1) if n_inputs != n_outputs else None
+        self.relu = nn.GELU()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = self.net(x)
+        res = x if self.downsample is None else self.downsample(x)
+        return self.relu(out + res)
+
+
+class PacketTCN(nn.Module):
+    def __init__(
+        self,
+        num_inputs: int = 8,
+        num_channels: List[int] = [32, 64, 64],
+        num_classes: int = 2,
+        kernel_size: int = 3,
+        dropout: float = 0.25,
+        head_type: str = "pool",
+    ):
+        super().__init__()
+        self.head_type = head_type.lower()
+        layers = []
+        total_rf = 1
+        for i, out_channels in enumerate(num_channels):
+            dilation_size = 2 ** i
+            in_channels = num_inputs if i == 0 else num_channels[i - 1]
+            padding = (kernel_size - 1) * dilation_size
+            total_rf += 2 * (kernel_size - 1) * dilation_size
+            layers.append(
+                TemporalBlock(in_channels, out_channels, kernel_size=kernel_size, stride=1,
+                              dilation=dilation_size, padding=padding, dropout=dropout)
+            )
+        self.receptive_field = total_rf
+        self.tcn = nn.Sequential(*layers)
+        self.global_pool = nn.AdaptiveAvgPool1d(1)
+        self.classifier = nn.Sequential(
+            nn.Linear(num_channels[-1], 64),
+            nn.BatchNorm1d(64, momentum=0.01),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(64, num_classes),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        features = self.tcn(x)
+        rep = self.global_pool(features).squeeze(-1) if self.head_type == "pool" else features[:, :, -1]
+        return self.classifier(rep)
+
+
+# =============================================================================
+# 3. Metrics, Training, CV, Threshold Sweep & ONNX Export
+# =============================================================================
+def compute_binary_metrics(y_true: np.ndarray, preds: np.ndarray) -> Dict[str, float]:
+    is_atk = (y_true > 0).astype(int)
+    pred_atk = (preds > 0).astype(int)
+    tp = int(((pred_atk == 1) & (is_atk == 1)).sum())
+    fp = int(((pred_atk == 1) & (is_atk == 0)).sum())
+    fn = int(((pred_atk == 0) & (is_atk == 1)).sum())
+    tn = int(((pred_atk == 0) & (is_atk == 0)).sum())
+    total = max(1, len(is_atk))
+
+    rec = (tp / (tp + fn) * 100.0) if (tp + fn) > 0 else 0.0
+    prec = (tp / (tp + fp) * 100.0) if (tp + fp) > 0 else 0.0
+    tnr = (tn / (tn + fp) * 100.0) if (tn + fp) > 0 else 0.0
+    acc = (tp + tn) / total * 100.0
+    bal_acc = (rec + tnr) / 2.0
+    f1 = (2 * prec * rec / (prec + rec)) if (prec + rec) > 0 else 0.0
+    f2 = (5 * prec * rec / (4 * prec + rec)) if (4 * prec + rec) > 0 else 0.0
+    denom = np.sqrt(float(tp + fp) * float(tp + fn) * float(tn + fp) * float(tn + fn))
+    mcc = ((tp * tn) - (fp * fn)) / denom if denom > 0 else 0.0
+
+    return {
+        "accuracy": acc, "recall": rec, "precision": prec, "specificity": tnr,
+        "fpr": 100.0 - tnr, "fnr": 100.0 - rec, "balanced_acc": bal_acc,
+        "f1": f1, "f2": f2, "mcc": mcc, "tp": tp, "tn": tn, "fp": fp, "fn": fn,
+    }
+
+
+@torch.no_grad()
+def eval_loader(model: nn.Module, loader: DataLoader, crit_train: nn.Module, crit_plain: nn.Module):
+    model.eval()
+    l_w, l_p, corr, seen = 0.0, 0.0, 0, 0
+    for x, y in loader:
+        x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
+        out = model(x)
+        n = y.size(0)
+        l_w += crit_train(out, y).item() * n
+        l_p += crit_plain(out, y).item() * n
+        corr += (out.argmax(dim=1) == y).sum().item()
+        seen += n
+    seen = max(1, seen)
+    return l_w / seen, l_p / seen, corr / seen * 100.0
+
+
+def train_model(
+    model: nn.Module,
+    train_loader: DataLoader,
+    train_eval_loader: DataLoader,
+    val_loader: DataLoader,
+    criterion: nn.Module,
+    optimizer: torch.optim.Optimizer,
+    scheduler,
+    epochs: int,
+    jitter_std: float = 0.02,
+    history_csv: Optional[str] = None,
+    model_save_path: Optional[str] = None,
+    log_prefix: str = "",
+):
+    history_rows = []
+    best_val_acc = -1.0
+    best_state = None
+    best_epoch = 0
+    plain_ce = nn.CrossEntropyLoss()
+
+    for epoch in range(1, epochs + 1):
+        t_ep = time.time()
+        current_lr = optimizer.param_groups[0]["lr"]
+        model.train()
+
+        for xb, yb in train_loader:
+            xb, yb = xb.to(device, non_blocking=True), yb.to(device, non_blocking=True)
+            if jitter_std > 0.0:
+                # Apply jitter only to continuous channels (0 and 2) where packet is non-zero
+                mask = (xb[:, 1:2, :] != 0.0).float()
+                noise = torch.randn_like(xb) * jitter_std * mask
+                noise[:, [1, 3, 4, 5, 6, 7], :] = 0.0
+                xb = xb + noise
+
+            optimizer.zero_grad(set_to_none=True)
+            out = model(xb)
+            loss = criterion(out, yb)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            optimizer.step()
+
+        scheduler.step()
+
+        tr_loss, tr_plain, tr_acc = eval_loader(model, train_eval_loader, criterion, plain_ce)
+        val_loss, val_plain, val_acc = eval_loader(model, val_loader, criterion, plain_ce)
+        elapsed_ep = time.time() - t_ep
+
+        acc_gap = tr_acc - val_acc
+        loss_gap = val_loss - tr_loss
+        history_rows.append({
+            "epoch": epoch, "train_loss": round(tr_loss, 5), "train_accuracy": round(tr_acc, 4),
+            "val_loss": round(val_loss, 5), "val_accuracy": round(val_acc, 4),
+            "accuracy_gap": round(acc_gap, 4), "loss_gap": round(loss_gap, 5),
+            "learning_rate": round(current_lr, 6), "elapsed_seconds": round(elapsed_ep, 2),
+        })
+        if history_csv:
+            pd.DataFrame(history_rows).to_csv(history_csv, index=False)
+
+        logger.info(
+            "%sEpoch %2d/%2d | Train Loss: %.4f, Acc: %.2f%% | Val Loss: %.4f, Acc: %.2f%% | AccGap: %+.2f%% | %.1fs",
+            log_prefix, epoch, epochs, tr_loss, tr_acc, val_loss, val_acc, acc_gap, elapsed_ep,
+        )
+
+        if val_acc > best_val_acc:
+            best_val_acc = val_acc
+            best_epoch = epoch
+            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            if model_save_path:
+                torch.save({"model_state_dict": best_state, "epoch": epoch, "val_acc": val_acc}, model_save_path)
+
+    if best_state is not None:
+        model.load_state_dict(best_state)
+    return model, history_rows, {"best_epoch": best_epoch, "best_val_acc": best_val_acc}
+
+
+def sweep_validation_threshold(model: nn.Module, val_loader: DataLoader, tune_metric: str = "mcc"):
+    model.eval()
+    all_probs, all_targets = [], []
+    with torch.no_grad():
+        for xb, yb in val_loader:
+            probs = torch.softmax(model(xb.to(device)), dim=1)
+            all_probs.append((1.0 - probs[:, 0]).cpu().numpy())
+            all_targets.append(yb.numpy())
+
+    probs_arr = np.concatenate(all_probs)
+    is_attack = (np.concatenate(all_targets) > 0).astype(int)
+
+    best_tau, best_score = 0.50, -1.0
+    sweep_results = []
+    for tau in np.arange(0.05, 0.9601, 0.01):
+        m = compute_binary_metrics(is_attack, (probs_arr >= tau).astype(int))
+        sweep_results.append({
+            "tau": round(float(tau), 2), "accuracy": round(m["accuracy"], 3),
+            "recall": round(m["recall"], 2), "precision": round(m["precision"], 2),
+            "fpr": round(m["fpr"], 3), "f1": round(m["f1"], 2), "mcc": round(m["mcc"], 4),
+            "fp": m["fp"], "fn": m["fn"],
+        })
+        if m[tune_metric] > best_score:
+            best_score, best_tau = m[tune_metric], float(tau)
+
+    logger.info("Validation Threshold Sweep Complete: Optimal Tau* = %.2f (MCC = %.4f)", best_tau, best_score)
+    return best_tau, {"sweep_table": sweep_results, "optimal_tau": best_tau, "tune_metric": tune_metric}
+
+
+def export_onnx_model(model: nn.Module, onnx_path: str) -> bool:
+    model_cpu = model.to("cpu").eval()
+    dummy_input = torch.randn(1, NUM_FEATS, MAX_PKTS, dtype=torch.float32)
+    try:
+        export_kwargs = dict(
+            export_params=True, opset_version=17, do_constant_folding=True,
+            input_names=["input"], output_names=["logits"],
+            dynamic_axes={"input": {0: "batch_size"}, "logits": {0: "batch_size"}},
+        )
+        if "dynamo" in inspect.signature(torch.onnx.export).parameters:
+            export_kwargs["dynamo"] = False
+        torch.onnx.export(model_cpu, dummy_input, onnx_path, **export_kwargs)
+        logger.info("Exported ONNX model to: %s (%.2f MB)", onnx_path, os.path.getsize(onnx_path) / (1024 * 1024))
+        return True
+    except Exception as exc:
+        logger.warning("ONNX export failed (%s). Install onnx if needed.", exc)
+        return False
+    finally:
+        model.to(device)
+
+
+# =============================================================================
+# 4. Main Execution Pipeline
+# =============================================================================
+X_raw, y_all = load_packet_npz_dataset(NPZ_DIR)
+idx_train, idx_val, idx_test = make_block_indices(
+    len(y_all), BLOCK_SIZE, TRAIN_RATIO, VAL_RATIO, SPLIT_SEED, y_all
+)
+logger.info("Block Split | train=%d | val=%d | test=%d", len(idx_train), len(idx_val), len(idx_test))
+
+# 4A. 5-Fold Stratified Block-Grouped CV on Train+Val
+idx_dev = np.sort(np.concatenate([idx_train, idx_val]))
+groups = idx_dev // BLOCK_SIZE
+sgkf = StratifiedGroupKFold(n_splits=CV_FOLDS, shuffle=True, random_state=SPLIT_SEED)
+fold_records, cv_hist_rows = [], []
+
+for fold_idx, (tr_pos, va_pos) in enumerate(sgkf.split(idx_dev, y_all[idx_dev], groups=groups), start=1):
+    tr_idx, va_idx = idx_dev[tr_pos], idx_dev[va_pos]
+    scaler_f = fit_packet_scaler(X_raw[tr_idx])
+    X_tr_f = transform_packet_tensors(X_raw[tr_idx], scaler_f)
+    X_va_f = transform_packet_tensors(X_raw[va_idx], scaler_f)
+
+    cw_f = torch.tensor(compute_class_weights(y_all[tr_idx]), dtype=torch.float32, device=device)
+    crit_f = nn.CrossEntropyLoss(weight=cw_f, label_smoothing=LABEL_SMOOTHING)
+    torch.manual_seed(SEED + fold_idx)
+    model_f = PacketTCN(NUM_FEATS, CHANNELS, 2, KERNEL_SIZE, DROPOUT, HEAD_TYPE).to(device)
+    opt_f = torch.optim.AdamW(model_f.parameters(), lr=LR, weight_decay=WEIGHT_DECAY)
+    sched_f = torch.optim.lr_scheduler.CosineAnnealingLR(opt_f, T_max=CV_EPOCHS, eta_min=1e-5)
+
+    tr_loader_f = DataLoader(TensorDataset(torch.from_numpy(X_tr_f), torch.from_numpy(y_all[tr_idx])),
+                             batch_size=BATCH_SIZE, shuffle=True, drop_last=True)
+    va_loader_f = DataLoader(TensorDataset(torch.from_numpy(X_va_f), torch.from_numpy(y_all[va_idx])),
+                             batch_size=BATCH_SIZE, shuffle=False)
+    sub = np.random.default_rng(SEED + fold_idx).choice(len(X_tr_f), size=min(len(X_tr_f), TRAIN_EVAL_SUBSET), replace=False)
+    tre_loader_f = DataLoader(TensorDataset(torch.from_numpy(X_tr_f[sub]), torch.from_numpy(y_all[tr_idx][sub])),
+                              batch_size=BATCH_SIZE, shuffle=False)
+
+    model_f, f_hist, _ = train_model(
+        model_f, tr_loader_f, tre_loader_f, va_loader_f, crit_f, opt_f, sched_f,
+        epochs=CV_EPOCHS, jitter_std=JITTER_STD, log_prefix=f"[Fold {fold_idx}/{CV_FOLDS}] "
+    )
+    for r in f_hist:
+        cv_hist_rows.append({"fold": fold_idx, **r})
+
+    model_f.eval()
+    probs_f = []
+    with torch.no_grad():
+        for vx, _ in va_loader_f:
+            probs_f.append((1.0 - torch.softmax(model_f(vx.to(device)), dim=1)[:, 0]).cpu().numpy())
+    m_f = compute_binary_metrics(y_all[va_idx], (np.concatenate(probs_f) >= 0.50).astype(int))
+    fold_records.append({
+        "fold": fold_idx, "val_accuracy": round(m_f["accuracy"], 4),
+        "val_recall_tpr": round(m_f["recall"], 4), "val_fpr": round(m_f["fpr"], 4),
+        "val_mcc": round(m_f["mcc"], 4),
+    })
+    logger.info("Fold %d Summary | Acc: %.2f%% | Recall: %.2f%% | FPR: %.2f%% | MCC: %.4f",
+                fold_idx, m_f["accuracy"], m_f["recall"], m_f["fpr"], m_f["mcc"])
+    del model_f, X_tr_f, X_va_f, tr_loader_f, va_loader_f, tre_loader_f
+    torch.cuda.empty_cache()
+    gc.collect()
+
+pd.DataFrame(fold_records).to_csv(CV_RESULTS_CSV, index=False)
+pd.DataFrame(cv_hist_rows).to_csv(CV_HISTORY_CSV, index=False)
+
+# 4B. Final Model Training
+scaler = fit_packet_scaler(X_raw[idx_train])
+joblib.dump(scaler, SCALER_SAVE_PATH)
+
+X_train_t = transform_packet_tensors(X_raw[idx_train], scaler)
+X_val_t = transform_packet_tensors(X_raw[idx_val], scaler)
+X_test_t = transform_packet_tensors(X_raw[idx_test], scaler)
+y_train, y_val, y_test = y_all[idx_train], y_all[idx_val], y_all[idx_test]
+
+del X_raw, y_all
+gc.collect()
+
+cw_np = compute_class_weights(y_train)
+criterion = nn.CrossEntropyLoss(weight=torch.tensor(cw_np, dtype=torch.float32, device=device),
+                                label_smoothing=LABEL_SMOOTHING)
+torch.manual_seed(SEED)
+model = PacketTCN(NUM_FEATS, CHANNELS, 2, KERNEL_SIZE, DROPOUT, HEAD_TYPE).to(device)
+optimizer = torch.optim.AdamW(model.parameters(), lr=LR, weight_decay=WEIGHT_DECAY)
+scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=EPOCHS, eta_min=1e-5)
+
+train_loader = DataLoader(TensorDataset(torch.from_numpy(X_train_t), torch.from_numpy(y_train)),
+                          batch_size=BATCH_SIZE, shuffle=True, drop_last=True)
+val_loader = DataLoader(TensorDataset(torch.from_numpy(X_val_t), torch.from_numpy(y_val)),
+                        batch_size=BATCH_SIZE, shuffle=False)
+test_loader = DataLoader(TensorDataset(torch.from_numpy(X_test_t), torch.from_numpy(y_test)),
+                         batch_size=BATCH_SIZE, shuffle=False)
+
+sub_idx = np.random.default_rng(SEED).choice(len(X_train_t), size=min(len(X_train_t), TRAIN_EVAL_SUBSET), replace=False)
+train_eval_loader = DataLoader(TensorDataset(torch.from_numpy(X_train_t[sub_idx]), torch.from_numpy(y_train[sub_idx])),
+                               batch_size=BATCH_SIZE, shuffle=False)
+
+model, history_rows, train_summary = train_model(
+    model, train_loader, train_eval_loader, val_loader, criterion, optimizer, scheduler,
+    epochs=EPOCHS, jitter_std=JITTER_STD, history_csv=HISTORY_CSV,
+    model_save_path=MODEL_SAVE_PATH, log_prefix="[Final] "
+)
+
+# 4C. Threshold Tuning & Final Blind Test Evaluation
+optimal_tau, sweep_info = sweep_validation_threshold(model, val_loader, tune_metric=TUNE_METRIC)
+
+model.eval()
+test_logits = []
+with torch.no_grad():
+    for xb, _ in test_loader:
+        test_logits.append(model(xb.to(device)).cpu())
+logits = torch.cat(test_logits, dim=0)
+p_attack = (1.0 - torch.softmax(logits, dim=1)[:, 0]).numpy()
+m_arg = compute_binary_metrics(y_test, (p_attack >= 0.50).astype(int))
+m_tau = compute_binary_metrics(y_test, (p_attack >= optimal_tau).astype(int))
+
+print("\n" + "=" * 86)
+print(f"FINAL PACKET-TCN TEST RESULTS (tau=0.50 vs tau*={optimal_tau:.3f})")
+print("=" * 86)
+print(f"  Accuracy          : {m_arg['accuracy']:.2f}%  |  {m_tau['accuracy']:.2f}%")
+print(f"  Recall (TPR)      : {m_arg['recall']:.2f}%  |  {m_tau['recall']:.2f}%")
+print(f"  False Alarm (FPR) : {m_arg['fpr']:.2f}%  |  {m_tau['fpr']:.2f}%")
+print(f"  Precision (PPV)   : {m_arg['precision']:.2f}%  |  {m_tau['precision']:.2f}%")
+print(f"  Balanced Accuracy : {m_arg['balanced_acc']:.2f}%  |  {m_tau['balanced_acc']:.2f}%")
+print(f"  MCC               : {m_arg['mcc']:.4f}  |  {m_tau['mcc']:.4f}")
+print(f"  TP / TN / FP / FN : {m_tau['tp']:,} / {m_tau['tn']:,} / {m_tau['fp']:,} / {m_tau['fn']:,}")
+print("=" * 86 + "\n")
+
+# 4D. Export Checkpoint, ONNX, Deploy Config & Bundle
+scaler_params = {
+    "type": "standard_selective",
+    "scaled_channel_indices": [0, 2],
+    "feature_names": PACKET_FEATURES,
+    "mean": [float(v) for v in scaler.mean_],
+    "scale": [float(v) for v in scaler.scale_],
+    "rule": "For non-padded packets (direction != 0), x[:, c] = (x[:, c] - mean[i]) / scale[i] for c in [0, 2]. Keep padding = 0.0.",
+}
+
+torch.save({
+    "model_state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+    "feature_names": PACKET_FEATURES,
+    "class_names": CLASS_NAMES,
+    "scaler_params": scaler_params,
+    "optimal_tau": float(optimal_tau),
+    "input_shape": [1, NUM_FEATS, MAX_PKTS],
+}, MODEL_SAVE_PATH)
+
+onnx_ok = export_onnx_model(model, ONNX_SAVE_PATH) if EXPORT_ONNX else False
+
+deploy_config = {
+    "model_files": {"pytorch": MODEL_SAVE_PATH, "onnx": ONNX_SAVE_PATH if onnx_ok else None, "scaler": SCALER_SAVE_PATH},
+    "input_tensor_shape": [1, NUM_FEATS, MAX_PKTS],
+    "feature_names": PACKET_FEATURES,
+    "scaler": scaler_params,
+    "optimal_tau": float(optimal_tau),
+    "test_metrics": m_tau,
+}
+with open(DEPLOY_CONFIG_JSON, "w") as fp:
+    json.dump(deploy_config, fp, indent=2)
+
+bundle_files = [
+    MODEL_SAVE_PATH, ONNX_SAVE_PATH, SCALER_SAVE_PATH, DEPLOY_CONFIG_JSON,
+    HISTORY_CSV, CV_RESULTS_CSV, CV_HISTORY_CSV,
+]
+with zipfile.ZipFile(DEPLOY_ZIP_PATH, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    for fname in bundle_files:
+        if os.path.exists(fname):
+            zf.write(fname, arcname=os.path.basename(fname))
+logger.info("Created Packet-TCN deployment bundle: %s (%.2f MB)",
+            DEPLOY_ZIP_PATH, os.path.getsize(DEPLOY_ZIP_PATH) / (1024 * 1024))

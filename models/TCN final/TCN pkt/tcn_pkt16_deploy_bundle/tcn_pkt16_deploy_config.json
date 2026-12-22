@@ -1,0 +1,65 @@
+{
+  "model_files": {
+    "pytorch": "tcn_pkt16_model.pt",
+    "onnx": null,
+    "scaler": "tcn_pkt16_scaler.joblib"
+  },
+  "input_tensor_shape": [
+    1,
+    8,
+    16
+  ],
+  "feature_names": [
+    "log1p_pkt_len",
+    "direction",
+    "log1p_iat_us",
+    "flag_syn",
+    "flag_ack",
+    "flag_fin",
+    "flag_rst",
+    "flag_psh"
+  ],
+  "scaler": {
+    "type": "standard_selective",
+    "scaled_channel_indices": [
+      0,
+      2
+    ],
+    "feature_names": [
+      "log1p_pkt_len",
+      "direction",
+      "log1p_iat_us",
+      "flag_syn",
+      "flag_ack",
+      "flag_fin",
+      "flag_rst",
+      "flag_psh"
+    ],
+    "mean": [
+      4.698159940171363,
+      6.2007065362887435
+    ],
+    "scale": [
+      1.1699715776090889,
+      4.871810946732737
+    ],
+    "rule": "For non-padded packets (direction != 0), x[:, c] = (x[:, c] - mean[i]) / scale[i] for c in [0, 2]. Keep padding = 0.0."
+  },
+  "optimal_tau": 0.7700000000000002,
+  "test_metrics": {
+    "accuracy": 99.8733705772812,
+    "recall": 99.72647702407002,
+    "precision": 99.53046516706705,
+    "specificity": 99.90350089766606,
+    "fpr": 0.09649910233393655,
+    "fnr": 0.27352297592997843,
+    "balanced_acc": 99.81498896086805,
+    "f1": 99.628374685758,
+    "f2": 99.68721291395076,
+    "mcc": 0.9955212772775769,
+    "tp": 45575,
+    "tn": 222585,
+    "fp": 215,
+    "fn": 125
+  }
+}

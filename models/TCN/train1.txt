@@ -1,0 +1,1305 @@
+import gc
+import inspect
+import json
+import logging
+import os
+import shutil
+import time
+import warnings
+import zipfile
+from typing import Dict, List, Optional, Tuple
+
+import joblib
+import numpy as np
+import pandas as pd
+from sklearn.model_selection import StratifiedGroupKFold
+from sklearn.preprocessing import LabelEncoder, MinMaxScaler, StandardScaler
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+warnings.filterwarnings("ignore")
+
+for handler in logging.root.handlers[:]:
+    logging.root.removeHandler(handler)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    datefmt="%H:%M:%S",
+)
+logger = logging.getLogger("TCN_RunB_Colab_Deploy")
+
+# =============================================================================
+# CONFIGURATION
+# =============================================================================
+MOUNT_DRIVE = False
+BACKUP_TO_DRIVE = True
+DOWNLOAD_BUNDLE = False
+
+DATA_FILE = "/content/11_21_15_5_dataset_fixed120s.csv"
+CACHE_DIR = "./tcn_cache_d_15_5_fixed120s"
+
+MAX_RUNTIME_SECONDS: Optional[int] = 9000
+# IMPORTANT: keep False when data/split/hyperparameters change. Delete old
+# tcn_run_d_history.csv / tcn_run_d_model.pt / tcn_d_cv_*.csv before any fresh run.
+RESUME_FROM_CHECKPOINT = False
+TARGET_MAX_LOSS_GAP = 0.02
+TARGET_MAX_ACC_GAP = 0.5
+
+MODEL_SAVE_PATH = "tcn_run_d_model.pt"
+ONNX_SAVE_PATH = "tcn_run_d_model.onnx"
+SCALER_SAVE_PATH = "tcn_d_scaler.joblib"
+DEPLOY_CONFIG_JSON = "tcn_d_deploy_config.json"
+HISTORY_CSV = "tcn_run_d_history.csv"
+CV_RESULTS_CSV = "tcn_d_cv_results.csv"
+CV_HISTORY_CSV = "tcn_d_cv_history.csv"
+METRICS_JSON = "tcn_d_run_metrics.json"
+DEPLOY_ZIP_PATH = "tcn_d_deploy_bundle.zip"
+EXPORT_ONNX = True
+
+# Split settings
+TARGET_COL = "is_attack"
+SPLIT_STRATEGY = "stratified_block"       # contiguous blocks stratified by dominant class
+BLOCK_SIZE = 1000                         # still 33x larger than WINDOW_FLOWS=30; zero window leakage
+TRAIN_RATIO = 0.70
+VAL_RATIO = 0.10
+SAMPLE_FRACTION = 1.0                     # must stay 1.0: subsampling rows breaks window density
+SCALER_TYPE = "minmax"
+
+# Rare-class oversampling of REAL windows (no synthetic rows). Rows of these classes are repeated
+# in the TRAIN target list only; val/test and the train-eval subset keep the original indices.
+OVERSAMPLE_RARE = True
+OVERSAMPLE_REPEAT = 2                     # total copies of each rare-class target (1 = off)
+RARE_CLASSES = [
+    "Bot", "Web Attack - XSS", "Web Attack - Brute Force",
+    "Web Attack - Sql Injection", "Infiltration", "Heartbleed",
+]
+
+# Per-attack-type loss weights (multiplier on top of the normal attack class weight, ~3.55).
+# Applied per training window in BOTH CV and Final training.
+USE_RARE_LOSS_WEIGHTS = True
+RARE_LOSS_WEIGHTS = {
+    "Bot": 3.0,
+    "Web Attack - XSS": 2.0,
+    "Web Attack - Brute Force": 2.0,
+    "Web Attack - Sql Injection": 2.0,
+    "Infiltration": 2.0,
+    "Heartbleed": 2.0,
+}
+
+# Model / training hyperparameters (shared identically by CV and Final training)
+CHANNELS = [32, 64, 128, 128]
+KERNEL_SIZE = 3
+HEAD_TYPE = "last_step"
+DROPOUT = 0.20
+OPTIMIZER = "adamw"
+LR = 0.00015
+WEIGHT_DECAY = 0.01
+BATCH_SIZE = 512
+EPOCHS = 10
+CV_FOLDS = 5                              # stratified block-grouped K-fold on Train+Val (0 = skip)
+CV_EPOCHS = EPOCHS                        # locked to EPOCHS so CV and Final use the exact same schedule
+WINDOW_FLOWS = 30
+WINDOW_SECONDS = 120.0
+LABEL_SMOOTHING = 0.02
+JITTER_STD = 0.01
+TUNE_METRIC = "mcc"                       # "mcc", "accuracy", "balanced_acc", "f1", "f2", "recall"
+TARGET_RECALL = 99.5
+SEED = 42
+EVAL_ONLY = False
+
+# Per-epoch train metrics are computed (eval mode, no jitter) on a fixed train subset to save time.
+# Set to None to evaluate the full train set.
+TRAIN_EVAL_SUBSET: Optional[int] = 400_000
+
+# =============================================================================
+# 1. Setup & Features
+# =============================================================================
+RUN_START_TIME = time.time()
+
+torch.manual_seed(SEED)
+np.random.seed(SEED)
+if torch.cuda.is_available():
+    torch.cuda.manual_seed_all(SEED)
+    torch.backends.cudnn.benchmark = True
+
+print("PyTorch version:", torch.__version__)
+print("CUDA available: ", torch.cuda.is_available())
+if torch.cuda.is_available():
+    print("GPU Device:     ", torch.cuda.get_device_name(0))
+
+if MOUNT_DRIVE:
+    from google.colab import drive
+    drive.mount("/content/drive")
+
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+logger.info("Using device: %s", device)
+
+ORIGINAL_15_FEATURES: List[str] = [
+    "Flow Duration", "Total Fwd Packets", "Total Backward Packets",
+    "Total Length of Fwd Packets", "Total Length of Bwd Packets",
+    "Flow Packets/s", "Flow IAT Mean", "Flow IAT Max", "Fwd IAT Min",
+    "Packet Length Std", "SYN Flag Count", "ACK Flag Count", "RST Flag Count",
+    "Init_Win_bytes_forward", "Init_Win_bytes_backward",
+]
+CUSTOM_5_FEATURES: List[str] = [
+    "Inter_Flow_Time_Delta", "Flow_Frequency_Window", "Unique_Dst_Ports_Window",
+    "Bytes_Per_Packet_Ratio", "SYN_ACK_Ratio",
+]
+FEATURES_20: List[str] = ORIGINAL_15_FEATURES + CUSTOM_5_FEATURES
+
+
+def time_budget_exceeded(max_seconds: Optional[int]) -> bool:
+    if max_seconds is None or max_seconds <= 0:
+        return False
+    return (time.time() - RUN_START_TIME) >= max_seconds
+
+
+def resolve_data_file(data_file: str) -> str:
+    candidates = [
+        data_file,
+        "/content/11_21_15_5_dataset_fixed120s.csv",
+        "/content/drive/MyDrive/11_21_15_5_dataset_fixed120s.csv",
+        "11_21_15_5_dataset_fixed120s.csv",
+    ]
+    for path in candidates:
+        if path and os.path.exists(path):
+            return path
+    raise FileNotFoundError(f"Dataset '{data_file}' not found. Checked: {candidates}")
+
+
+def make_scaler():
+    return MinMaxScaler(feature_range=(0.0, 1.0), clip=True) if SCALER_TYPE.lower() == "minmax" else StandardScaler()
+
+
+def extract_scaler_params(scaler, scaler_type: str, feature_names: List[str]) -> Dict:
+    if scaler_type.lower() == "minmax":
+        return {
+            "type": "minmax",
+            "feature_range": [0.0, 1.0],
+            "clip": True,
+            "feature_names": feature_names,
+            "data_min": [float(v) for v in scaler.data_min_],
+            "data_max": [float(v) for v in scaler.data_max_],
+            "data_range": [float(v) for v in scaler.data_range_],
+            "scale": [float(v) for v in scaler.scale_],
+            "min": [float(v) for v in scaler.min_],
+            "numpy_formula": "np.clip(x * scale + min, 0.0, 1.0)",
+        }
+    return {
+        "type": "standard",
+        "clip": False,
+        "feature_names": feature_names,
+        "mean": [float(v) for v in scaler.mean_],
+        "scale": [float(v) for v in scaler.scale_],
+        "var": [float(v) for v in scaler.var_],
+        "numpy_formula": "(x - mean) / scale",
+    }
+
+
+def compute_class_weights(y_train: np.ndarray, target_col: str, num_classes: int) -> np.ndarray:
+    if target_col.lower() in ["is_attack", "binary"]:
+        neg_count = float((y_train == 0).sum())
+        pos_count = float((y_train == 1).sum())
+        pos_weight = min(4.0, max(1.0, (neg_count / pos_count) * 0.75)) if pos_count > 0 else 1.0
+        return np.array([1.0, pos_weight], dtype=np.float32)
+    counts = np.bincount(y_train, minlength=num_classes)
+    total = float(len(y_train))
+    k = float(num_classes)
+    return np.array([total / (k * max(1, counts[c])) for c in range(num_classes)], dtype=np.float32)
+
+
+# =============================================================================
+# 2. Load Raw Dataset (kept in ORIGINAL ROW ORDER - never shuffled or subsampled)
+# =============================================================================
+def load_raw_arrays(
+    data_file: str,
+    target_col: str = "is_attack",
+    sample_fraction: float = 1.0,
+    seed: int = 42,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, List[str], List[str], str]:
+    resolved_file = resolve_data_file(data_file)
+    t0 = time.time()
+    logger.info("Loading dataset from: %s", resolved_file)
+
+    header_cols = [c.strip() for c in pd.read_csv(resolved_file, nrows=1).columns]
+    active_features = FEATURES_20 if all(f in header_cols for f in FEATURES_20) else [
+        c for c in header_cols if c not in ["is_attack", "label", "Label", "Source IP", "Destination Port", "Timestamp"]
+    ][:20]
+
+    usecols = set(active_features + ["is_attack", "label", "Label"])
+    df = pd.read_csv(resolved_file, usecols=lambda c: c.strip() in usecols, low_memory=False)
+    df.columns = df.columns.str.strip()
+
+    if 0.0 < sample_fraction < 1.0:
+        logger.warning("SAMPLE_FRACTION < 1.0 thins the stream and makes 30-flow windows sparser than deployment.")
+        df = df.sample(frac=sample_fraction, random_state=seed).sort_index().reset_index(drop=True)
+
+    for col in active_features:
+        if col not in df.columns:
+            df[col] = 0.0
+        df[col] = (
+            pd.to_numeric(df[col], errors="coerce")
+            .replace([np.inf, -np.inf], np.nan)
+            .fillna(0.0)
+            .astype(np.float32)
+        )
+
+    X_all = df[active_features].to_numpy(dtype=np.float32, copy=True)
+
+    if "Label" in df.columns:
+        multi_labels = df["Label"].astype(str).str.strip().to_numpy()
+    elif "label" in df.columns:
+        multi_labels = df["label"].astype(str).str.strip().to_numpy()
+    else:
+        multi_labels = df[target_col].astype(str).str.strip().to_numpy()
+
+    if target_col.lower() in ["is_attack", "binary"]:
+        y_all = (
+            df["is_attack"].to_numpy(dtype=np.int64)
+            if "is_attack" in df.columns
+            else np.where(np.char.upper(multi_labels.astype(str)) == "BENIGN", 0, 1).astype(np.int64)
+        )
+        class_names = ["BENIGN", "ATTACK"]
+    else:
+        le = LabelEncoder()
+        y_all = le.fit_transform(multi_labels).astype(np.int64)
+        class_names = list(le.classes_)
+
+    del df
+    gc.collect()
+    logger.info(
+        "Loaded %d rows | %d features | %d classes (%s) in %.2fs",
+        len(y_all), len(active_features), len(class_names), class_names, time.time() - t0,
+    )
+    return X_all, y_all, multi_labels, active_features, class_names, resolved_file
+
+
+def make_block_indices(
+    n: int,
+    block: int,
+    train_ratio: float,
+    val_ratio: float,
+    window: int,
+    seed: int,
+    multi_labels: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Assign whole contiguous blocks to train/val/test, stratified by each block's dominant label.
+    Flows inside each block stay 100% chronological; the first (window-1) rows of every block are
+    dropped as targets so no window crosses a split boundary."""
+    nb = (n + block - 1) // block
+    rows = np.arange(n)
+    block_of = rows // block
+
+    block_class = np.empty(nb, dtype=object)
+    for b in range(nb):
+        lbls = multi_labels[b * block : min(n, (b + 1) * block)]
+        non_benign = lbls[lbls != "BENIGN"]
+        target_pool = non_benign if len(non_benign) > 0 else lbls
+        vals, counts = np.unique(target_pool, return_counts=True)
+        block_class[b] = vals[np.argmax(counts)]
+
+    rng = np.random.default_rng(seed)
+    role = np.empty(nb, dtype=np.int8)
+    for cls in np.unique(block_class):
+        b_ids = np.where(block_class == cls)[0]
+        rng.shuffle(b_ids)
+        m = len(b_ids)
+        n_tr = max(1, int(round(m * train_ratio)))
+        n_va = int(round(m * val_ratio))
+        if m >= 3 and n_va == 0:
+            n_va = 1
+        if n_tr + n_va > m:
+            n_va = max(0, m - n_tr)
+        role[b_ids[:n_tr]] = 0
+        role[b_ids[n_tr:n_tr + n_va]] = 1
+        role[b_ids[n_tr + n_va:]] = 2
+
+    valid = (rows % block) >= (window - 1)
+    r = role[block_of]
+    return rows[(r == 0) & valid], rows[(r == 1) & valid], rows[(r == 2) & valid]
+
+
+def oversample_indices(idx: np.ndarray, labels: np.ndarray, rare_classes: List[str], repeat: int) -> np.ndarray:
+    """Repeat the target indices of rare classes. Each copy is a real 30-flow window from the stream."""
+    if repeat <= 1 or not rare_classes:
+        return idx
+    mask = np.isin(labels[idx], rare_classes)
+    if not mask.any():
+        return idx
+    return np.concatenate([idx] + [idx[mask]] * (repeat - 1))
+
+
+def build_sample_weights(labels: np.ndarray, y: np.ndarray, class_weights_np: np.ndarray,
+                         rare_w: Dict[str, float]) -> np.ndarray:
+    """One weight per stream row: normal class weight, times a multiplier for rare attack types."""
+    w = class_weights_np[y].astype(np.float32)
+    for name, mult in rare_w.items():
+        w[labels == name] *= float(mult)
+    return w
+
+
+def report_split_sanity(multi_labels: np.ndarray, splits: Dict[str, np.ndarray]) -> None:
+    """Checks the file is time-ordered enough for blocks to make sense and rare classes survive the split."""
+    switches = int((multi_labels[1:] != multi_labels[:-1]).sum())
+    logger.info("Label switches along the stream: %d (very low => file may be sorted by label, blocks would be single-class)", switches)
+    classes = sorted(np.unique(multi_labels))
+    header = f"  {'Class':<32}" + "".join(f"{k:>12}" for k in splits)
+    logger.info("Per-class target counts per split:\n%s\n%s", header, "\n".join(
+        f"  {c:<32}" + "".join(f"{int((multi_labels[idx] == c).sum()):>12,d}" for idx in splits.values())
+        for c in classes
+    ))
+    for name, idx in splits.items():
+        missing = [c for c in classes if (multi_labels[idx] == c).sum() == 0]
+        if missing:
+            logger.warning("Split '%s' has NO rows of: %s (try a smaller BLOCK_SIZE or another seed)", name, missing)
+
+
+# =============================================================================
+# 3. GPU window loader over ONE shared dense stream
+# =============================================================================
+def build_stream_tensors(
+    X_all: np.ndarray, y_all: np.ndarray, scaler, window_flows: int, dev: torch.device
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Scale the whole stream once, prepend (W-1) zero rows, move to GPU. Window for target i = x_padded[i : i+W]."""
+    Xs = scaler.transform(X_all).astype(np.float32)
+    pad = np.zeros((max(0, window_flows - 1), Xs.shape[1]), dtype=np.float32)
+    x_padded = torch.from_numpy(np.concatenate([pad, Xs], axis=0)).to(dev)
+    y_t = torch.from_numpy(np.ascontiguousarray(y_all, dtype=np.int64)).to(dev)
+    del Xs
+    return x_padded, y_t
+
+
+class FastGPUWindowLoader:
+    """Slices causal windows from the shared dense stream; only the TARGET indices differ per split.
+    If sample_w is given (train loader only) it also yields a per-window loss weight."""
+
+    def __init__(
+        self,
+        x_padded: torch.Tensor,
+        y_all: torch.Tensor,
+        target_idx: np.ndarray,
+        window_flows: int,
+        batch_size: int,
+        shuffle: bool,
+        dev: torch.device,
+        sample_w: Optional[torch.Tensor] = None,
+    ):
+        self.x_padded = x_padded
+        self.y = y_all
+        self.sample_w = sample_w
+        self.target_idx = torch.as_tensor(np.asarray(target_idx), dtype=torch.long, device=dev)
+        self.window_flows = max(1, window_flows)
+        self.batch_size = batch_size
+        self.shuffle = shuffle
+        self.device = dev
+        self.offsets = torch.arange(self.window_flows, device=dev)
+
+    def __len__(self) -> int:
+        return (len(self.target_idx) + self.batch_size - 1) // self.batch_size
+
+    def __iter__(self):
+        n = len(self.target_idx)
+        order = self.target_idx[torch.randperm(n, device=self.device)] if self.shuffle else self.target_idx
+        for s in range(0, n, self.batch_size):
+            idx = order[s:s + self.batch_size]
+            if self.shuffle and idx.numel() < 2:   # BatchNorm needs >1 sample in train mode
+                continue
+            xb = self.x_padded[idx.unsqueeze(1) + self.offsets].transpose(1, 2).contiguous()
+            if self.sample_w is not None:
+                yield xb, self.y[idx], self.sample_w[idx]
+            else:
+                yield xb, self.y[idx]
+
+
+# =============================================================================
+# 4. TCN Architecture & Shared Training Component Builder
+# =============================================================================
+class Chomp1d(nn.Module):
+    def __init__(self, chomp_size: int):
+        super().__init__()
+        self.chomp_size = chomp_size
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x if self.chomp_size == 0 else x[:, :, :-self.chomp_size].contiguous()
+
+
+class TemporalBlock(nn.Module):
+    def __init__(self, n_inputs, n_outputs, kernel_size, stride, dilation, padding, dropout=0.15):
+        super().__init__()
+        self.conv1 = nn.Conv1d(n_inputs, n_outputs, kernel_size, stride=stride, padding=padding, dilation=dilation)
+        self.chomp1 = Chomp1d(padding)
+        self.bn1 = nn.BatchNorm1d(n_outputs, momentum=0.01)
+        self.act1 = nn.GELU()
+        self.dropout1 = nn.Dropout(dropout)
+
+        self.conv2 = nn.Conv1d(n_outputs, n_outputs, kernel_size, stride=stride, padding=padding, dilation=dilation)
+        self.chomp2 = Chomp1d(padding)
+        self.bn2 = nn.BatchNorm1d(n_outputs, momentum=0.01)
+        self.act2 = nn.GELU()
+        self.dropout2 = nn.Dropout(dropout)
+
+        self.net = nn.Sequential(
+            self.conv1, self.chomp1, self.bn1, self.act1, self.dropout1,
+            self.conv2, self.chomp2, self.bn2, self.act2, self.dropout2,
+        )
+        self.downsample = nn.Conv1d(n_inputs, n_outputs, 1) if n_inputs != n_outputs else None
+        self.relu = nn.GELU()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = self.net(x)
+        res = x if self.downsample is None else self.downsample(x)
+        return self.relu(out + res)
+
+
+class TemporalConvNetRunB(nn.Module):
+    def __init__(
+        self,
+        num_inputs: int = 20,
+        num_channels: List[int] = [32, 64, 128, 128],
+        num_classes: int = 2,
+        kernel_size: int = 3,
+        dropout: float = 0.15,
+        head_type: str = "last_step",
+    ):
+        super().__init__()
+        self.head_type = head_type.lower()
+        layers = []
+        total_rf = 1
+        for i, out_channels in enumerate(num_channels):
+            dilation_size = 2 ** i
+            in_channels = num_inputs if i == 0 else num_channels[i - 1]
+            padding = (kernel_size - 1) * dilation_size
+            total_rf += 2 * (kernel_size - 1) * dilation_size
+            layers.append(
+                TemporalBlock(in_channels, out_channels, kernel_size=kernel_size, stride=1,
+                              dilation=dilation_size, padding=padding, dropout=dropout)
+            )
+
+        self.receptive_field = total_rf
+        self.tcn = nn.Sequential(*layers)
+        self.global_pool = nn.AdaptiveAvgPool1d(1) if self.head_type == "pool" else None
+
+        self.classifier = nn.Sequential(
+            nn.Linear(num_channels[-1], 128),
+            nn.BatchNorm1d(128, momentum=0.01),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(128, num_classes),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        features = self.tcn(x)
+        rep = self.global_pool(features).squeeze(-1) if self.head_type == "pool" else features[:, :, -1]
+        return self.classifier(rep)
+
+
+def build_training_components(
+    num_features: int,
+    num_classes: int,
+    y_train_ref: np.ndarray,
+    y_all: np.ndarray,
+    labels: np.ndarray,
+    epochs: int,
+    seed: int,
+    dev: torch.device,
+):
+    """Single source of truth for model, optimizer, scheduler, criterion, and rare sample weights.
+    Used identically by BOTH cross-validation and final model training."""
+    torch.manual_seed(seed)
+    model = TemporalConvNetRunB(
+        num_inputs=num_features,
+        num_channels=CHANNELS,
+        num_classes=num_classes,
+        kernel_size=KERNEL_SIZE,
+        dropout=DROPOUT,
+        head_type=HEAD_TYPE,
+    ).to(dev)
+
+    opt_cls = torch.optim.AdamW if OPTIMIZER == "adamw" else torch.optim.Adam
+    optimizer = opt_cls(model.parameters(), lr=LR, weight_decay=WEIGHT_DECAY)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=1e-5)
+
+    class_weights_np = compute_class_weights(y_train_ref, TARGET_COL, num_classes)
+    class_weights_t = torch.tensor(class_weights_np, dtype=torch.float32, device=dev)
+    criterion = nn.CrossEntropyLoss(weight=class_weights_t, label_smoothing=LABEL_SMOOTHING)
+
+    sw_gpu = None
+    if USE_RARE_LOSS_WEIGHTS:
+        sw_np = build_sample_weights(labels, y_all, class_weights_np, RARE_LOSS_WEIGHTS)
+        sw_gpu = torch.from_numpy(sw_np).to(dev)
+
+    return model, optimizer, scheduler, criterion, class_weights_np, sw_gpu
+
+
+# =============================================================================
+# 5. Metrics, Training, CV, Threshold Sweep, Eval, ONNX
+# =============================================================================
+def compute_binary_metrics(y_true: np.ndarray, preds: np.ndarray) -> Dict[str, float]:
+    is_atk = (y_true > 0).astype(int)
+    pred_atk = (preds > 0).astype(int)
+    tp = int(((pred_atk == 1) & (is_atk == 1)).sum())
+    fp = int(((pred_atk == 1) & (is_atk == 0)).sum())
+    fn = int(((pred_atk == 0) & (is_atk == 1)).sum())
+    tn = int(((pred_atk == 0) & (is_atk == 0)).sum())
+    total = max(1, len(is_atk))
+
+    rec = (tp / (tp + fn) * 100.0) if (tp + fn) > 0 else 0.0
+    prec = (tp / (tp + fp) * 100.0) if (tp + fp) > 0 else 0.0
+    tnr = (tn / (tn + fp) * 100.0) if (tn + fp) > 0 else 0.0
+    acc = (tp + tn) / total * 100.0
+    bal_acc = (rec + tnr) / 2.0
+    f1 = (2 * prec * rec / (prec + rec)) if (prec + rec) > 0 else 0.0
+    f2 = (5 * prec * rec / (4 * prec + rec)) if (4 * prec + rec) > 0 else 0.0
+    denom = np.sqrt(float(tp + fp) * float(tp + fn) * float(tn + fp) * float(tn + fn))
+    mcc = ((tp * tn) - (fp * fn)) / denom if denom > 0 else 0.0
+
+    return {
+        "accuracy": acc, "recall": rec, "precision": prec, "specificity": tnr,
+        "fpr": 100.0 - tnr, "fnr": 100.0 - rec, "balanced_acc": bal_acc,
+        "f1": f1, "f2": f2, "mcc": mcc, "tp": tp, "tn": tn, "fp": fp, "fn": fn,
+    }
+
+
+@torch.no_grad()
+def eval_loader(model: nn.Module, loader, crit_train: nn.Module, crit_plain: nn.Module) -> Tuple[float, float, float]:
+    """Eval-mode pass. Returns (train-criterion loss, plain unweighted CE, accuracy %)."""
+    model.eval()
+    l_w, l_p, corr, seen = 0.0, 0.0, 0, 0
+    for x, y in loader:
+        out = model(x)
+        n = y.size(0)
+        l_w += crit_train(out, y).item() * n
+        l_p += crit_plain(out, y).item() * n
+        corr += (out.argmax(dim=1) == y).sum().item()
+        seen += n
+    seen = max(1, seen)
+    return l_w / seen, l_p / seen, corr / seen * 100.0
+
+
+def train_model(
+    model: nn.Module,
+    train_loader: FastGPUWindowLoader,
+    train_eval_loader: FastGPUWindowLoader,
+    val_loader: FastGPUWindowLoader,
+    criterion: nn.Module,
+    optimizer: torch.optim.Optimizer,
+    scheduler=None,
+    epochs: int = 15,
+    jitter_std: float = 0.0,
+    history_csv: Optional[str] = "tcn_run_d_history.csv",
+    model_save_path: Optional[str] = "tcn_run_d_model.pt",
+    checkpoint_extra: Optional[Dict] = None,
+    log_prefix: str = "",
+    max_runtime_seconds: Optional[int] = None,
+    resume_from_checkpoint: bool = False,
+) -> Tuple[nn.Module, List[Dict], Dict]:
+    history_rows: List[Dict] = []
+    best_val_acc = -1.0
+    best_state = None
+    best_epoch = 0
+    start_epoch = 1
+    plain_ce = nn.CrossEntropyLoss()
+
+    if resume_from_checkpoint and history_csv and os.path.exists(history_csv):
+        try:
+            df_hist = pd.read_csv(history_csv)
+            if len(df_hist) > 0 and "epoch" in df_hist.columns:
+                history_rows = df_hist.to_dict(orient="records")
+                start_epoch = int(df_hist["epoch"].max()) + 1
+                best_idx = int(df_hist["val_accuracy"].idxmax())
+                best_val_acc = float(df_hist.loc[best_idx, "val_accuracy"])
+                best_epoch = int(df_hist.loc[best_idx, "epoch"])
+                logger.info("%sResuming from epoch %d/%d (prior best Val Acc: %.2f%% at ep %d)",
+                            log_prefix, start_epoch, epochs, best_val_acc, best_epoch)
+        except Exception as exc:
+            logger.warning("%sCould not load history CSV (%s); starting fresh.", log_prefix, exc)
+
+    if resume_from_checkpoint and model_save_path and os.path.exists(model_save_path):
+        try:
+            ckpt = torch.load(model_save_path, map_location="cpu")
+            if isinstance(ckpt, dict) and "model_state_dict" in ckpt:
+                model.load_state_dict(ckpt["model_state_dict"])
+                best_state = {k: v.detach().cpu().clone() for k, v in ckpt["model_state_dict"].items()}
+                if "val_acc" in ckpt and float(ckpt["val_acc"]) > best_val_acc:
+                    best_val_acc = float(ckpt["val_acc"])
+                if "epoch" in ckpt and best_epoch == 0:
+                    best_epoch = int(ckpt["epoch"])
+                model.to(device)
+        except Exception as exc:
+            logger.warning("%sCould not load prior checkpoint weights (%s).", log_prefix, exc)
+
+    # Fast-forward the LR schedule when resuming so it does not restart from the top.
+    if scheduler is not None and start_epoch > 1:
+        for _ in range(start_epoch - 1):
+            scheduler.step()
+
+    for epoch in range(start_epoch, epochs + 1):
+        if time_budget_exceeded(max_runtime_seconds):
+            logger.warning("%sReached max runtime budget (%ss) before epoch %d/%d. Stopping cleanly.",
+                           log_prefix, max_runtime_seconds, epoch, epochs)
+            break
+
+        t_ep = time.time()
+        current_lr = optimizer.param_groups[0]["lr"]
+        model.train()
+
+        for batch in train_loader:
+            xb, yb = batch[0], batch[1]
+            if jitter_std > 0.0:
+                xb = xb + torch.randn_like(xb) * jitter_std
+            optimizer.zero_grad(set_to_none=True)
+            out = model(xb)
+            if len(batch) == 3:      # per-sample weights already include the attack class weight
+                per = F.cross_entropy(out, yb, reduction="none", label_smoothing=LABEL_SMOOTHING)
+                loss = (per * batch[2]).sum() / batch[2].sum()
+            else:
+                loss = criterion(out, yb)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            optimizer.step()
+
+        if scheduler is not None:
+            scheduler.step()
+
+        tr_loss, tr_plain, tr_acc = eval_loader(model, train_eval_loader, criterion, plain_ce)
+        val_loss, val_plain, val_acc = eval_loader(model, val_loader, criterion, plain_ce)
+
+        elapsed_ep = time.time() - t_ep
+        acc_gap = tr_acc - val_acc
+        loss_gap = val_loss - tr_loss
+        abs_loss_gap = abs(loss_gap)
+        plain_gap = abs(val_plain - tr_plain)
+
+        history_rows.append({
+            "epoch": epoch,
+            "train_loss": round(tr_loss, 5),
+            "train_accuracy": round(tr_acc, 4),
+            "val_loss": round(val_loss, 5),
+            "val_accuracy": round(val_acc, 4),
+            "accuracy_gap": round(acc_gap, 4),
+            "loss_gap": round(loss_gap, 5),
+            "abs_loss_gap": round(abs_loss_gap, 5),
+            "train_plain_ce": round(tr_plain, 5),
+            "val_plain_ce": round(val_plain, 5),
+            "abs_plain_ce_gap": round(plain_gap, 5),
+            "learning_rate": round(current_lr, 6),
+            "elapsed_seconds": round(elapsed_ep, 2),
+        })
+        if history_csv:
+            pd.DataFrame(history_rows).to_csv(history_csv, index=False)
+
+        logger.info(
+            "%sEpoch %2d/%2d | Train Loss: %.4f, Acc: %.2f%% | Val Loss: %.4f, Acc: %.2f%% | AccGap: %+.2f%% | |LossGap|: %.4f | PlainCE tr/val: %.4f/%.4f (|gap| %.4f) | %.1fs",
+            log_prefix, epoch, epochs, tr_loss, tr_acc, val_loss, val_acc, acc_gap, abs_loss_gap,
+            tr_plain, val_plain, plain_gap, elapsed_ep,
+        )
+
+        if val_acc > best_val_acc:
+            best_val_acc = val_acc
+            best_epoch = epoch
+            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            if model_save_path:
+                payload = {"model_state_dict": best_state, "epoch": epoch, "val_acc": val_acc}
+                if checkpoint_extra:
+                    payload.update(checkpoint_extra)
+                torch.save(payload, model_save_path)
+                logger.info("  -> Saved new best checkpoint to %s", model_save_path)
+
+    if best_state is not None:
+        model.load_state_dict(best_state)
+
+    last = history_rows[-1] if history_rows else None
+    return model, history_rows, {
+        "best_epoch": best_epoch,
+        "best_val_acc": best_val_acc,
+        "final_abs_loss_gap": last["abs_loss_gap"] if last else None,
+        "final_abs_plain_ce_gap": last.get("abs_plain_ce_gap") if last else None,
+        "final_acc_gap": last["accuracy_gap"] if last else None,
+        "within_target_loss_gap": (last["abs_loss_gap"] < TARGET_MAX_LOSS_GAP) if last else False,
+        "within_target_plain_ce_gap": (last.get("abs_plain_ce_gap", 1e9) < TARGET_MAX_LOSS_GAP) if last else False,
+        "within_target_acc_gap": (abs(last["accuracy_gap"]) < TARGET_MAX_ACC_GAP) if last else False,
+    }
+
+
+def sweep_validation_threshold(model, val_loader, target_recall=99.5, tune_metric="mcc"):
+    """Sweep the attack-probability threshold on VAL only. The range goes ABOVE 0.5 because training
+    with an attack class weight inflates attack probabilities (neutral cut-off is about w/(1+w))."""
+    model.eval()
+    all_attack_probs, all_targets = [], []
+    with torch.no_grad():
+        for xb, yb in val_loader:
+            probs = torch.softmax(model(xb), dim=1)
+            all_attack_probs.append((1.0 - probs[:, 0]).cpu().numpy())
+            all_targets.append(yb.cpu().numpy())
+
+    probs_arr = np.concatenate(all_attack_probs)
+    targets_arr = np.concatenate(all_targets)
+    is_attack = (targets_arr > 0).astype(int)
+
+    best_tau, best_score = 0.50, -1.0
+    sweep_results = []
+    for tau in np.arange(0.05, 0.9601, 0.01):
+        preds = (probs_arr >= tau).astype(int)
+        m = compute_binary_metrics(is_attack, preds)
+        sweep_results.append({
+            "tau": round(float(tau), 2), "accuracy": round(m["accuracy"], 3),
+            "recall": round(m["recall"], 2), "precision": round(m["precision"], 2),
+            "fpr": round(m["fpr"], 3), "f1": round(m["f1"], 2), "f2": round(m["f2"], 2),
+            "balanced_acc": round(m["balanced_acc"], 2), "mcc": round(m["mcc"], 4),
+            "fp": m["fp"], "fn": m["fn"],
+        })
+        if tune_metric == "mcc" and m["mcc"] > best_score:
+            best_score, best_tau = m["mcc"], float(tau)
+        elif tune_metric == "accuracy" and m["accuracy"] > best_score:
+            best_score, best_tau = m["accuracy"], float(tau)
+        elif tune_metric == "balanced_acc" and m["balanced_acc"] > best_score:
+            best_score, best_tau = m["balanced_acc"], float(tau)
+        elif tune_metric == "f2" and m["f2"] > best_score:
+            best_score, best_tau = m["f2"], float(tau)
+        elif tune_metric == "f1" and m["f1"] > best_score:
+            best_score, best_tau = m["f1"], float(tau)
+        elif tune_metric == "recall" and m["recall"] >= target_recall and m["f1"] > best_score:
+            best_score, best_tau = m["f1"], float(tau)
+
+    rows = [r for r in sweep_results if abs(r["tau"] * 100 % 5) < 1e-6 or abs(r["tau"] - best_tau) < 1e-9]
+    logger.info("Val threshold sweep (every 0.05 + best):\n  %6s %9s %8s %7s %8s %6s %6s\n%s",
+                "tau", "acc%", "recall%", "fpr%", "mcc", "fp", "fn",
+                "\n".join(f"  {r['tau']:>6.2f} {r['accuracy']:>9.3f} {r['recall']:>8.2f} {r['fpr']:>7.3f} "
+                           f"{r['mcc']:>8.4f} {r['fp']:>6d} {r['fn']:>6d}" for r in rows))
+    logger.info("Validation Threshold Sweep Complete: Optimal Tau* = %.2f (Metric: %s)", best_tau, tune_metric)
+    return best_tau, {"sweep_table": sweep_results, "optimal_tau": best_tau, "tune_metric": tune_metric}
+
+
+def run_block_kfold_cv(
+    X_all: np.ndarray,
+    y_all: np.ndarray,
+    idx_dev: np.ndarray,
+    num_classes: int,
+    labels: np.ndarray,
+    n_folds: int = 5,
+    cv_epochs: int = 10,
+) -> Dict:
+    """Stratified block-grouped K-fold on the Train+Val pool using the EXACT same model config and
+    training strategy (oversampling, rare loss weights, optimizer, scheduler, jitter) as final training."""
+    logger.info("=" * 80)
+    logger.info("STARTING %d-FOLD STRATIFIED BLOCK-GROUPED CV (%d epochs/fold | block=%d | window=%d | rare_loss_w=%s)",
+                n_folds, cv_epochs, BLOCK_SIZE, WINDOW_FLOWS, USE_RARE_LOSS_WEIGHTS)
+    logger.info("=" * 80)
+
+    groups = idx_dev // BLOCK_SIZE
+    sgkf = StratifiedGroupKFold(n_splits=n_folds, shuffle=True, random_state=SEED)
+    fold_records: List[Dict] = []
+    cv_epoch_history: List[Dict] = []
+    completed_folds = set()
+
+    if RESUME_FROM_CHECKPOINT and os.path.exists(CV_RESULTS_CSV):
+        try:
+            df_prev = pd.read_csv(CV_RESULTS_CSV)
+            if "fold" in df_prev.columns and len(df_prev) > 0:
+                fold_records = df_prev.to_dict(orient="records")
+                completed_folds = set(int(f) for f in df_prev["fold"].tolist())
+                logger.info("Resuming CV: completed folds %s", sorted(completed_folds))
+        except Exception as exc:
+            logger.warning("Could not load CV results (%s); starting from fold 1.", exc)
+
+    if RESUME_FROM_CHECKPOINT and os.path.exists(CV_HISTORY_CSV):
+        try:
+            cv_epoch_history = pd.read_csv(CV_HISTORY_CSV).to_dict(orient="records")
+        except Exception:
+            cv_epoch_history = []
+
+    for fold_idx, (tr_pos, va_pos) in enumerate(sgkf.split(idx_dev, labels[idx_dev], groups=groups), start=1):
+        if fold_idx in completed_folds:
+            continue
+        if time_budget_exceeded(MAX_RUNTIME_SECONDS):
+            logger.warning("Reached max runtime budget before Fold %d/%d. Stopping CV.", fold_idx, n_folds)
+            break
+
+        t_fold = time.time()
+        tr_idx, va_idx = idx_dev[tr_pos], idx_dev[va_pos]
+
+        scaler_f = make_scaler()
+        scaler_f.fit(X_all[tr_idx])
+        x_pad_f, y_gpu_f = build_stream_tensors(X_all, y_all, scaler_f, WINDOW_FLOWS, device)
+
+        model_f, opt_f, sched_f, crit_f, _, sw_gpu_f = build_training_components(
+            num_features=X_all.shape[1],
+            num_classes=num_classes,
+            y_train_ref=y_all[tr_idx],
+            y_all=y_all,
+            labels=labels,
+            epochs=cv_epochs,
+            seed=SEED + fold_idx,
+            dev=device,
+        )
+
+        tr_fit_idx = oversample_indices(tr_idx, labels, RARE_CLASSES, OVERSAMPLE_REPEAT) if OVERSAMPLE_RARE else tr_idx
+        tr_loader_f = FastGPUWindowLoader(
+            x_pad_f, y_gpu_f, tr_fit_idx, WINDOW_FLOWS, BATCH_SIZE, True, device, sample_w=sw_gpu_f
+        )
+        va_loader_f = FastGPUWindowLoader(x_pad_f, y_gpu_f, va_idx, WINDOW_FLOWS, BATCH_SIZE, False, device)
+        sub = np.sort(np.random.default_rng(SEED + fold_idx).choice(
+            tr_idx, size=min(len(tr_idx), TRAIN_EVAL_SUBSET or len(tr_idx)), replace=False))
+        tre_loader_f = FastGPUWindowLoader(x_pad_f, y_gpu_f, sub, WINDOW_FLOWS, BATCH_SIZE, False, device)
+
+        model_f, fold_hist, best_info = train_model(
+            model=model_f, train_loader=tr_loader_f, train_eval_loader=tre_loader_f, val_loader=va_loader_f,
+            criterion=crit_f, optimizer=opt_f, scheduler=sched_f, epochs=cv_epochs,
+            jitter_std=JITTER_STD, history_csv=None, model_save_path=None,
+            log_prefix=f"[Fold {fold_idx}/{n_folds}] ", max_runtime_seconds=MAX_RUNTIME_SECONDS,
+            resume_from_checkpoint=False,
+        )
+        for row in fold_hist:
+            cv_epoch_history.append({"fold": fold_idx, **row})
+        pd.DataFrame(cv_epoch_history).to_csv(CV_HISTORY_CSV, index=False)
+
+        model_f.eval()
+        all_probs, all_y = [], []
+        with torch.no_grad():
+            for vx, vy in va_loader_f:
+                probs = torch.softmax(model_f(vx), dim=1)
+                all_probs.append((1.0 - probs[:, 0]).cpu().numpy())
+                all_y.append(vy.cpu().numpy())
+
+        m_fold = compute_binary_metrics(np.concatenate(all_y), (np.concatenate(all_probs) >= 0.50).astype(int))
+        rec = {
+            "fold": fold_idx, "best_epoch": best_info["best_epoch"],
+            "val_accuracy": round(m_fold["accuracy"], 4),
+            "val_balanced_acc": round(m_fold["balanced_acc"], 4),
+            "val_recall_tpr": round(m_fold["recall"], 4),
+            "val_precision": round(m_fold["precision"], 4),
+            "val_fpr": round(m_fold["fpr"], 4),
+            "val_f1": round(m_fold["f1"], 4),
+            "val_f2": round(m_fold["f2"], 4),
+            "val_mcc": round(m_fold["mcc"], 4),
+            "elapsed_sec": round(time.time() - t_fold, 1),
+        }
+        fold_records.append(rec)
+        pd.DataFrame(fold_records).sort_values("fold").to_csv(CV_RESULTS_CSV, index=False)
+        logger.info(
+            "Fold %d/%d Summary | Acc: %.2f%% | BalAcc: %.2f%% | Recall: %.2f%% | FPR: %.2f%% | MCC: %.4f (%.1fs)",
+            fold_idx, n_folds, rec["val_accuracy"], rec["val_balanced_acc"],
+            rec["val_recall_tpr"], rec["val_fpr"], rec["val_mcc"], rec["elapsed_sec"],
+        )
+
+        del model_f, opt_f, sched_f, tr_loader_f, va_loader_f, tre_loader_f, x_pad_f, y_gpu_f, sw_gpu_f
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        gc.collect()
+
+    df_cv = pd.DataFrame(fold_records).sort_values("fold")
+    df_cv.to_csv(CV_RESULTS_CSV, index=False)
+    n_done = len(df_cv)
+
+    def _m(col):
+        return round(float(df_cv[col].mean()), 4) if n_done > 0 else 0.0
+
+    def _s(col):
+        return round(float(df_cv[col].std(ddof=1)), 4) if n_done > 1 else 0.0
+
+    summary = {
+        "n_folds_target": n_folds, "n_folds_completed": n_done, "cv_epochs": cv_epochs,
+        "mean_accuracy": _m("val_accuracy"), "std_accuracy": _s("val_accuracy"),
+        "mean_balanced_acc": _m("val_balanced_acc"), "std_balanced_acc": _s("val_balanced_acc"),
+        "mean_recall_tpr": _m("val_recall_tpr"), "std_recall_tpr": _s("val_recall_tpr"),
+        "mean_f1": _m("val_f1"), "std_f1": _s("val_f1"),
+        "mean_mcc": _m("val_mcc"), "std_mcc": _s("val_mcc"),
+        "folds": fold_records,
+    }
+
+    print("\n" + "=" * 86)
+    print(f"{n_done}/{n_folds}-FOLD STRATIFIED BLOCK-GROUPED CV SUMMARY (Train+Val Pool)")
+    print("=" * 86)
+    print(f"  Accuracy          : {summary['mean_accuracy']:.2f}% ± {summary['std_accuracy']:.2f}%")
+    print(f"  Balanced Accuracy : {summary['mean_balanced_acc']:.2f}% ± {summary['std_balanced_acc']:.2f}%")
+    print(f"  Recall (TPR)      : {summary['mean_recall_tpr']:.2f}% ± {summary['std_recall_tpr']:.2f}%")
+    print(f"  F1-Score          : {summary['mean_f1']:.2f}% ± {summary['std_f1']:.2f}%")
+    print(f"  MCC               : {summary['mean_mcc']:.4f} ± {summary['std_mcc']:.4f}")
+    print(f"  Saved per-fold CSV: {CV_RESULTS_CSV}")
+    print(f"  Saved epoch CSV   : {CV_HISTORY_CSV}")
+    print("=" * 86 + "\n")
+    return summary
+
+
+def evaluate_run_b(model, test_loader, optimal_tau, class_names, test_attack_names=None) -> Dict:
+    model.eval()
+    all_logits, all_targets = [], []
+    t0 = time.time()
+    with torch.no_grad():
+        for xb, yb in test_loader:
+            all_logits.append(model(xb).cpu())
+            all_targets.append(yb.cpu())
+
+    eval_time = time.time() - t0
+    logits = torch.cat(all_logits, dim=0)
+    targets = torch.cat(all_targets, dim=0).numpy()
+    total_samples = len(targets)
+
+    probs = torch.softmax(logits, dim=1).numpy()
+    p_attack = 1.0 - probs[:, 0]
+    preds_arg = logits.argmax(dim=1).numpy()
+    preds_tau = (p_attack >= optimal_tau).astype(int)
+
+    m_arg = compute_binary_metrics(targets, preds_arg)
+    m_tau = compute_binary_metrics(targets, preds_tau)
+
+    pd.DataFrame(
+        np.array([[m_tau["tn"], m_tau["fp"]], [m_tau["fn"], m_tau["tp"]]]),
+        index=["BENIGN", "ATTACK"], columns=["BENIGN", "ATTACK"],
+    ).to_csv("tcn_run_d_confusion_matrix.csv")
+
+    print("\n" + "=" * 90)
+    print("PART 1: OVERALL EXACT-TYPE ACCURACY")
+    print("=" * 90)
+    print(f"  Overall Model Accuracy (Baseline tau=0.50):                 {m_arg['accuracy']:.2f}%")
+    print(f"  Overall Model Accuracy (Recall-Tuned tau*={optimal_tau:.3f}):           {m_tau['accuracy']:.2f}%")
+    print("=" * 90)
+    print("PART 2: BINARY INTRUSION DETECTION (IS_ATTACK ONLY)")
+    print("=" * 90)
+    print(f"  {'Metric Description':<36} | {'Default (tau = 0.50)':>22} | {'Recall-Tuned (tau* = ' + f'{optimal_tau:.3f})':>24}")
+    print("-" * 90)
+    print(f"  {'Attack Detection Rate (Recall / TPR)':<36} | {m_arg['recall']:>21.2f}% | {m_tau['recall']:>23.2f}%")
+    print(f"  {'Miss Rate (FNR - Undetected Attacks)':<36} | {m_arg['fnr']:>21.2f}% | {m_tau['fnr']:>23.2f}%")
+    print(f"  {'False Alarm Rate (FPR / FAR)':<36} | {m_arg['fpr']:>21.2f}% | {m_tau['fpr']:>23.2f}%")
+    print(f"  {'Specificity (TNR - Normal Allowed)':<36} | {m_arg['specificity']:>21.2f}% | {m_tau['specificity']:>23.2f}%")
+    print(f"  {'Precision (PPV)':<36} | {m_arg['precision']:>21.2f}% | {m_tau['precision']:>23.2f}%")
+    print(f"  {'F2-Score (Recall-Biased)':<36} | {m_arg['f2']:>21.2f}% | {m_tau['f2']:>23.2f}%")
+    print(f"  {'Overall Accuracy':<36} | {m_arg['accuracy']:>21.2f}% | {m_tau['accuracy']:>23.2f}%")
+    print(f"  {'Balanced Accuracy':<36} | {m_arg['balanced_acc']:>21.2f}% | {m_tau['balanced_acc']:>23.2f}%")
+    print(f"  {'Matthews Correlation Coeff (MCC)':<36} | {m_arg['mcc']:>21.4f}  | {m_tau['mcc']:>23.4f} ")
+    print("-" * 90)
+    print("  CONFUSION MATRIX COUNTS:")
+    print(f"  -> True Positives  (TP) : {m_arg['tp']:>9,d}              | {m_tau['tp']:>11,d}")
+    print(f"  -> True Negatives  (TN) : {m_arg['tn']:>9,d}              | {m_tau['tn']:>11,d}")
+    print(f"  -> False Positives (FP) : {m_arg['fp']:>9,d}              | {m_tau['fp']:>11,d}")
+    print(f"  -> False Negatives (FN) : {m_arg['fn']:>9,d}              | {m_tau['fn']:>11,d}")
+    print("=" * 90)
+
+    if test_attack_names is not None and len(test_attack_names) == len(targets):
+        print("\n" + "=" * 90)
+        print("PART 3: TEST SET MISSED ATTACK (FN) BREAKDOWN BY ATTACK CATEGORY")
+        print("=" * 90)
+        print(f"  {'Attack Category':<30} | {'Test Total':>12} | {'Missed (FN)':>12} | {'Detection Rate':>16} | {'Det@0.50':>9} | {'MeanP(atk)':>10}")
+        print("-" * 90)
+        attack_records = []
+        unique_attacks = sorted([c for c in np.unique(test_attack_names) if c.upper() != "BENIGN"])
+        for atk in unique_attacks:
+            atk_mask = (test_attack_names == atk)
+            atk_total = int(atk_mask.sum())
+            if atk_total == 0:
+                continue
+            atk_fn = int(((preds_tau == 0) & atk_mask).sum())
+            atk_tp = atk_total - atk_fn
+            atk_recall = (atk_tp / atk_total) * 100.0
+            atk_rec50 = float((preds_arg[atk_mask] > 0).mean() * 100.0)
+            atk_meanp = float(p_attack[atk_mask].mean())
+            attack_records.append({
+                "Attack_Category": atk, "Test_Total_Flows": atk_total,
+                "Detected_Flows": atk_tp, "Missed_Flows_FN": atk_fn,
+                "Detection_Rate_Recall_Pct": round(atk_recall, 2),
+                "Detection_Rate_at_tau_0.50_Pct": round(atk_rec50, 2),
+                "Mean_P_attack": round(atk_meanp, 4),
+            })
+            print(f"  {atk:<30} | {atk_total:>12,d} | {atk_fn:>12,d} | {atk_recall:>15.2f}% | {atk_rec50:>8.2f}% | {atk_meanp:>10.3f}")
+        print("=" * 90 + "\n")
+        pd.DataFrame(attack_records).to_csv("tcn_run_d_per_attack_metrics.csv", index=False)
+
+    return {
+        "test_samples": total_samples,
+        "eval_time_seconds": round(eval_time, 2),
+        "throughput_fps": round(total_samples / max(1e-6, eval_time), 1),
+        "accuracy": round(m_tau["accuracy"], 4),
+        "attack_detection_rate_tpr": round(m_tau["recall"], 4),
+        "miss_rate_fnr": round(m_tau["fnr"], 4),
+        "false_alarm_rate_fpr": round(m_tau["fpr"], 4),
+        "specificity_tnr": round(m_tau["specificity"], 4),
+        "precision": round(m_tau["precision"], 4),
+        "f1_score": round(m_tau["f1"], 4),
+        "f2_score": round(m_tau["f2"], 4),
+        "balanced_accuracy": round(m_tau["balanced_acc"], 4),
+        "matthews_correlation_coefficient_mcc": round(m_tau["mcc"], 4),
+        "true_positives_tp": m_tau["tp"],
+        "true_negatives_tn": m_tau["tn"],
+        "false_positives_fp": m_tau["fp"],
+        "false_negatives_fn": m_tau["fn"],
+        "optimal_tau": round(optimal_tau, 4),
+    }
+
+
+def export_onnx_model(model: nn.Module, onnx_path: str, num_features: int, window_flows: int) -> bool:
+    model_cpu = model.to("cpu").eval()
+    dummy_input = torch.randn(1, num_features, window_flows, dtype=torch.float32)
+    try:
+        export_kwargs = dict(
+            export_params=True, opset_version=17, do_constant_folding=True,
+            input_names=["input"], output_names=["logits"],
+            dynamic_axes={"input": {0: "batch_size"}, "logits": {0: "batch_size"}},
+        )
+        if "dynamo" in inspect.signature(torch.onnx.export).parameters:
+            export_kwargs["dynamo"] = False
+
+        torch.onnx.export(model_cpu, dummy_input, onnx_path, **export_kwargs)
+        logger.info("Exported ONNX model to: %s (%.2f MB)", onnx_path, os.path.getsize(onnx_path) / (1024 * 1024))
+
+        try:
+            import onnxruntime as ort
+            sess = ort.InferenceSession(onnx_path, providers=["CPUExecutionProvider"])
+            ort_out = sess.run(["logits"], {"input": dummy_input.numpy()})[0]
+            with torch.no_grad():
+                pt_out = model_cpu(dummy_input).numpy()
+            logger.info("ONNX Runtime parity check PASSED | max logit diff = %.2e",
+                        float(np.max(np.abs(pt_out - ort_out))))
+        except ImportError:
+            logger.info("onnxruntime not installed (skipping parity test).")
+        return True
+    except Exception as exc:
+        logger.warning("ONNX export skipped/failed (%s). Run '!pip install -q onnx onnxruntime' first.", exc)
+        return False
+    finally:
+        model.to(device)
+
+
+# =============================================================================
+# 6. Pipeline
+# =============================================================================
+if RESUME_FROM_CHECKPOINT:
+    logger.warning("RESUME_FROM_CHECKPOINT=True: old history/checkpoint will be reused. "
+                   "Delete %s and %s if you changed data, split or hyperparameters.", HISTORY_CSV, MODEL_SAVE_PATH)
+
+X_all, y_all, multi_labels, active_features, class_names, resolved_data_file = load_raw_arrays(
+    data_file=DATA_FILE, target_col=TARGET_COL, sample_fraction=SAMPLE_FRACTION, seed=SEED,
+)
+num_features = len(active_features)
+num_classes = len(class_names)
+
+idx_train, idx_val, idx_test = make_block_indices(
+    n=len(y_all), block=BLOCK_SIZE, train_ratio=TRAIN_RATIO, val_ratio=VAL_RATIO,
+    window=WINDOW_FLOWS, seed=SEED, multi_labels=multi_labels,
+)
+logger.info("Stratified block split | block=%d | targets: train=%d val=%d test=%d",
+            BLOCK_SIZE, len(idx_train), len(idx_val), len(idx_test))
+report_split_sanity(multi_labels, {"train": idx_train, "val": idx_val, "test": idx_test})
+test_attack_names = multi_labels[idx_test].copy()
+idx_train_fit = oversample_indices(idx_train, multi_labels, RARE_CLASSES, OVERSAMPLE_REPEAT) if OVERSAMPLE_RARE else idx_train
+logger.info("Train targets: %d original -> %d after rare-class oversampling (x%d)",
+            len(idx_train), len(idx_train_fit), OVERSAMPLE_REPEAT if OVERSAMPLE_RARE else 1)
+
+# 6A. Stratified block-grouped CV on Train+Val targets (identical config & training strategy)
+cv_summary = None
+if not EVAL_ONLY and CV_FOLDS and CV_FOLDS > 1:
+    idx_dev = np.sort(np.concatenate([idx_train, idx_val]))
+    cv_summary = run_block_kfold_cv(
+        X_all=X_all, y_all=y_all, idx_dev=idx_dev, num_classes=num_classes, labels=multi_labels,
+        n_folds=CV_FOLDS, cv_epochs=CV_EPOCHS,
+    )
+
+# 6B. Final scaler: fit on TRAIN targets only, transform the whole dense stream once
+os.makedirs(CACHE_DIR, exist_ok=True)
+scaler = make_scaler()
+scaler.fit(X_all[idx_train])
+scaler_params = extract_scaler_params(scaler, SCALER_TYPE, active_features)
+joblib.dump(scaler, SCALER_SAVE_PATH)
+logger.info("Saved fitted %s scaler to: %s", SCALER_TYPE.upper(), SCALER_SAVE_PATH)
+
+x_padded, y_gpu = build_stream_tensors(X_all, y_all, scaler, WINDOW_FLOWS, device)
+
+# 6C. Final model, optimizer, scheduler, criterion, sample weights & loaders (identical builder to CV)
+model, optimizer, scheduler, criterion, class_weights_np, sw_gpu = build_training_components(
+    num_features=num_features,
+    num_classes=num_classes,
+    y_train_ref=y_all[idx_train],
+    y_all=y_all,
+    labels=multi_labels,
+    epochs=EPOCHS,
+    seed=SEED,
+    dev=device,
+)
+
+if sw_gpu is not None:
+    sw_np = sw_gpu.detach().cpu().numpy()
+    logger.info("Rare loss weights ON | benign=%.2f attack(mean, non-rare)=%.2f | Bot=%.2f",
+                sw_np[y_all == 0].mean(),
+                sw_np[(y_all == 1) & ~np.isin(multi_labels, list(RARE_LOSS_WEIGHTS))].mean(),
+                sw_np[multi_labels == "Bot"].mean() if (multi_labels == "Bot").any() else 0.0)
+
+np.save(os.path.join(CACHE_DIR, "idx_train.npy"), idx_train)
+np.save(os.path.join(CACHE_DIR, "idx_val.npy"), idx_val)
+np.save(os.path.join(CACHE_DIR, "idx_test.npy"), idx_test)
+np.save(os.path.join(CACHE_DIR, "test_attack_names.npy"), test_attack_names)
+
+cache_meta = {
+    "source_data_file": os.path.basename(resolved_data_file),
+    "feature_names": active_features,
+    "num_features": num_features,
+    "target_col": TARGET_COL,
+    "class_names": class_names,
+    "num_classes": num_classes,
+    "train_count": int(len(idx_train)),
+    "val_count": int(len(idx_val)),
+    "test_count": int(len(idx_test)),
+    "scaler_type": SCALER_TYPE,
+    "scaler_params": scaler_params,
+    "split_strategy": f"stratified_block({BLOCK_SIZE})",
+    "class_weights": class_weights_np.tolist(),
+    "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+}
+with open(os.path.join(CACHE_DIR, "metadata.json"), "w") as fp:
+    json.dump(cache_meta, fp, indent=2)
+
+val_loader = FastGPUWindowLoader(x_padded, y_gpu, idx_val, WINDOW_FLOWS, BATCH_SIZE, False, device)
+test_loader = FastGPUWindowLoader(x_padded, y_gpu, idx_test, WINDOW_FLOWS, BATCH_SIZE, False, device)
+
+train_loader = None
+train_eval_loader = None
+if not EVAL_ONLY:
+    train_loader = FastGPUWindowLoader(
+        x_padded, y_gpu, idx_train_fit, WINDOW_FLOWS, BATCH_SIZE, True, device, sample_w=sw_gpu
+    )
+    if TRAIN_EVAL_SUBSET and TRAIN_EVAL_SUBSET < len(idx_train):
+        sub = np.sort(np.random.default_rng(SEED).choice(idx_train, size=TRAIN_EVAL_SUBSET, replace=False))
+    else:
+        sub = idx_train
+    train_eval_loader = FastGPUWindowLoader(x_padded, y_gpu, sub, WINDOW_FLOWS, BATCH_SIZE, False, device)
+
+del X_all, y_all, multi_labels
+gc.collect()
+
+arch_config = {
+    "num_inputs": num_features,
+    "num_channels": CHANNELS,
+    "num_classes": num_classes,
+    "kernel_size": KERNEL_SIZE,
+    "dropout": DROPOUT,
+    "head_type": HEAD_TYPE,
+    "receptive_field": model.receptive_field,
+    "window_flows": WINDOW_FLOWS,
+    "input_tensor_layout": "[batch_size, num_features, window_flows]",
+    "single_inference_shape": [1, num_features, WINDOW_FLOWS],
+}
+
+logger.info("Final TCN Architecture | Channels: %s | RF: %d | Window: %d | Params: %s",
+            CHANNELS, model.receptive_field, WINDOW_FLOWS, f"{sum(p.numel() for p in model.parameters()):,}")
+
+history_rows: List[Dict] = []
+train_summary: Dict = {}
+if not EVAL_ONLY:
+    model, history_rows, train_summary = train_model(
+        model=model, train_loader=train_loader, train_eval_loader=train_eval_loader, val_loader=val_loader,
+        criterion=criterion, optimizer=optimizer, scheduler=scheduler, epochs=EPOCHS,
+        jitter_std=JITTER_STD, history_csv=HISTORY_CSV, model_save_path=MODEL_SAVE_PATH,
+        checkpoint_extra={
+            "architecture": arch_config, "feature_names": active_features,
+            "class_names": class_names, "scaler_params": scaler_params,
+        },
+        log_prefix="[Final] ", max_runtime_seconds=MAX_RUNTIME_SECONDS,
+        resume_from_checkpoint=RESUME_FROM_CHECKPOINT,
+    )
+    logger.info("Gap targets | acc gap<%.2f%%: %s | weighted-loss gap<%.2f: %s | plain-CE gap<%.2f: %s",
+                TARGET_MAX_ACC_GAP, train_summary.get("within_target_acc_gap"),
+                TARGET_MAX_LOSS_GAP, train_summary.get("within_target_loss_gap"),
+                TARGET_MAX_LOSS_GAP, train_summary.get("within_target_plain_ce_gap"))
+    del train_loader, train_eval_loader, sw_gpu
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    gc.collect()
+
+# 6D. Threshold sweep (val) + blind test evaluation
+optimal_tau, sweep_info = sweep_validation_threshold(
+    model, val_loader, target_recall=TARGET_RECALL, tune_metric=TUNE_METRIC
+)
+results = evaluate_run_b(model, test_loader, optimal_tau, class_names, test_attack_names=test_attack_names)
+results["sweep_info"] = sweep_info
+results["training_history"] = history_rows
+results["training_summary"] = train_summary
+results["cross_validation"] = cv_summary
+results["architecture"] = arch_config
+
+with open(METRICS_JSON, "w") as fp:
+    json.dump(results, fp, indent=2)
+logger.info("Saved final metrics JSON to: %s", METRICS_JSON)
+
+final_ckpt = {
+    "model_state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+    "architecture": arch_config,
+    "feature_names": active_features,
+    "class_names": class_names,
+    "scaler_params": scaler_params,
+    "optimal_tau": float(optimal_tau),
+    "window_seconds": WINDOW_SECONDS,
+    "source_dataset": os.path.basename(resolved_data_file),
+}
+torch.save(final_ckpt, MODEL_SAVE_PATH)
+logger.info("Updated %s with scaler_params, architecture, and optimal_tau=%.4f", MODEL_SAVE_PATH, optimal_tau)
+
+# 6E. ONNX + deploy config
+onnx_ok = export_onnx_model(model, ONNX_SAVE_PATH, num_features, WINDOW_FLOWS) if EXPORT_ONNX else False
+
+deploy_config = {
+    "model_files": {
+        "pytorch_checkpoint": MODEL_SAVE_PATH,
+        "onnx_model": ONNX_SAVE_PATH if onnx_ok else None,
+        "sklearn_scaler": SCALER_SAVE_PATH,
+    },
+    "source_dataset": os.path.basename(resolved_data_file),
+    "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    "architecture": arch_config,
+    "feature_names": active_features,
+    "class_names": class_names,
+    "inference_rule": {
+        "optimal_tau": float(optimal_tau),
+        "benign_class_index": 0,
+        "attack_probability": "p_attack = 1.0 - softmax(logits)[0]",
+        "is_attack_decision": "p_attack >= optimal_tau",
+        "window_padding_rule": "Zero-pad oldest rows on startup until 30 flows are buffered; feed oldest->newest along axis 2.",
+    },
+    "custom_feature_spec": {
+        "window_seconds": WINDOW_SECONDS,
+        "window_type": "per_source_ip_trailing_120s_fifo",
+        "Inter_Flow_Time_Delta": "min(120.0, max(0.0, t_now - t_prev_same_src_ip)) (0.0 for first flow)",
+        "Flow_Frequency_Window": "count of flows from same src_ip with (t_now - t_old) <= 120.0 (inclusive)",
+        "Unique_Dst_Ports_Window": "count of distinct dst_port from same src_ip with (t_now - t_old) <= 120.0 (inclusive)",
+        "Bytes_Per_Packet_Ratio": "(Total Length of Fwd Packets + Total Length of Bwd Packets) / max(1, Total Fwd Packets + Total Backward Packets)",
+        "SYN_ACK_Ratio": "SYN Flag Count / (ACK Flag Count + 1.0)",
+    },
+    "scaler": scaler_params,
+    "test_metrics_summary": {
+        "accuracy": results["accuracy"],
+        "recall_tpr": results["attack_detection_rate_tpr"],
+        "false_alarm_rate_fpr": results["false_alarm_rate_fpr"],
+        "precision": results["precision"],
+        "f1_score": results["f1_score"],
+        "f2_score": results["f2_score"],
+        "balanced_accuracy": results["balanced_accuracy"],
+        "mcc": results["matthews_correlation_coefficient_mcc"],
+    },
+    "cross_validation_summary": ({k: v for k, v in cv_summary.items() if k != "folds"} if cv_summary else None),
+}
+with open(DEPLOY_CONFIG_JSON, "w") as fp:
+    json.dump(deploy_config, fp, indent=2)
+logger.info("Saved standalone deployment config to: %s", DEPLOY_CONFIG_JSON)
+
+# 6F. Bundle
+bundle_files = [
+    MODEL_SAVE_PATH, ONNX_SAVE_PATH, SCALER_SAVE_PATH, DEPLOY_CONFIG_JSON, METRICS_JSON,
+    HISTORY_CSV, CV_RESULTS_CSV, CV_HISTORY_CSV, "tcn_run_d_confusion_matrix.csv", "tcn_run_d_per_attack_metrics.csv",
+]
+with zipfile.ZipFile(DEPLOY_ZIP_PATH, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    for fname in bundle_files:
+        if os.path.exists(fname):
+            zf.write(fname, arcname=os.path.basename(fname))
+logger.info("Created deployment bundle: %s (%.2f MB)", DEPLOY_ZIP_PATH, os.path.getsize(DEPLOY_ZIP_PATH) / (1024 * 1024))
+
+if BACKUP_TO_DRIVE and os.path.exists("/content/drive/MyDrive"):
+    drive_dir = "/content/drive/MyDrive/TCN_Deploy_Bundle_D"
+    os.makedirs(drive_dir, exist_ok=True)
+    for fname in bundle_files + [DEPLOY_ZIP_PATH]:
+        if os.path.exists(fname):
+            shutil.copy2(fname, os.path.join(drive_dir, os.path.basename(fname)))
+    logger.info("Backed up deployment files + ZIP to Google Drive: %s", drive_dir)
+
+if DOWNLOAD_BUNDLE:
+    from google.colab import files
+    files.download(DEPLOY_ZIP_PATH)

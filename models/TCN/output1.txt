@@ -1,0 +1,192 @@
+08:32:51 [INFO] Using device: cuda
+08:32:51 [INFO] Loading dataset from: /content/11_21_15_5_dataset_fixed120s.csv
+PyTorch version: 2.14.1+cu130
+CUDA available:  True
+GPU Device:      Tesla T4
+08:33:00 [INFO] Loaded 2600903 rows | 20 features | 2 classes (['BENIGN', 'ATTACK']) in 9.41s
+08:33:01 [INFO] Stratified block split | block=1000 | targets: train=1768094 val=253431 test=503949
+08:33:01 [INFO] Label switches along the stream: 2554 (very low => file may be sorted by label, blocks would be single-class)
+08:33:04 [INFO] Per-class target counts per split:
+  Class                                  train         val        test
+  BENIGN                             1,475,877     209,402     422,969
+  Bot                                    1,225          88         574
+  DoS GoldenEye                          6,658       1,019       2,326
+  DoS Hulk                             159,535      22,238      42,622
+  DoS Slowhttptest                       2,949       1,656         759
+  DoS slowloris                          3,813         902         994
+  FTP-Patator                            5,254         689       1,697
+  Heartbleed                                 8           1           2
+  Infiltration                              27           3           6
+  PortScan                             107,216      16,569      30,592
+  SSH-Patator                            4,005         639       1,047
+  Web Attack - Brute Force               1,083         117         240
+  Web Attack - Sql Injection                13           8           0
+  Web Attack - XSS                         431         100         121
+08:33:04 [WARNING] Split 'test' has NO rows of: ['Web Attack - Sql Injection'] (try a smaller BLOCK_SIZE or another seed)
+08:33:05 [INFO] Train targets: 1768094 original -> 1770881 after rare-class oversampling (x2)
+08:33:05 [INFO] ================================================================================
+08:33:05 [INFO] STARTING 5-FOLD STRATIFIED BLOCK-GROUPED CV (10 epochs/fold | block=1000 | window=30 | rare_loss_w=True)
+08:33:05 [INFO] ================================================================================
+08:34:18 [INFO] [Fold 1/5] Epoch  1/10 | Train Loss: 0.1777, Acc: 98.23% | Val Loss: 0.1850, Acc: 97.84% | AccGap: +0.39% | |LossGap|: 0.0073 | PlainCE tr/val: 0.0545/0.0599 (|gap| 0.0054) | 61.6s
+08:35:20 [INFO] [Fold 1/5] Epoch  2/10 | Train Loss: 0.1772, Acc: 98.25% | Val Loss: 0.1854, Acc: 97.86% | AccGap: +0.39% | |LossGap|: 0.0082 | PlainCE tr/val: 0.0490/0.0552 (|gap| 0.0062) | 62.0s
+08:36:23 [INFO] [Fold 1/5] Epoch  3/10 | Train Loss: 0.1799, Acc: 98.34% | Val Loss: 0.1907, Acc: 97.93% | AccGap: +0.41% | |LossGap|: 0.0108 | PlainCE tr/val: 0.0460/0.0541 (|gap| 0.0081) | 62.4s
+08:37:26 [INFO] [Fold 1/5] Epoch  4/10 | Train Loss: 0.1741, Acc: 98.31% | Val Loss: 0.1861, Acc: 97.90% | AccGap: +0.41% | |LossGap|: 0.0119 | PlainCE tr/val: 0.0464/0.0555 (|gap| 0.0090) | 62.9s
+08:38:28 [INFO] [Fold 1/5] Epoch  5/10 | Train Loss: 0.1727, Acc: 98.62% | Val Loss: 0.1848, Acc: 98.17% | AccGap: +0.45% | |LossGap|: 0.0122 | PlainCE tr/val: 0.0370/0.0456 (|gap| 0.0085) | 62.8s
+08:39:31 [INFO] [Fold 1/5] Epoch  6/10 | Train Loss: 0.1699, Acc: 98.61% | Val Loss: 0.1814, Acc: 98.23% | AccGap: +0.38% | |LossGap|: 0.0115 | PlainCE tr/val: 0.0371/0.0449 (|gap| 0.0078) | 62.7s
+08:40:34 [INFO] [Fold 1/5] Epoch  7/10 | Train Loss: 0.1706, Acc: 98.72% | Val Loss: 0.1822, Acc: 98.33% | AccGap: +0.40% | |LossGap|: 0.0115 | PlainCE tr/val: 0.0349/0.0428 (|gap| 0.0079) | 62.8s
+08:41:36 [INFO] [Fold 1/5] Epoch  8/10 | Train Loss: 0.1714, Acc: 98.57% | Val Loss: 0.1844, Acc: 98.12% | AccGap: +0.45% | |LossGap|: 0.0130 | PlainCE tr/val: 0.0355/0.0450 (|gap| 0.0095) | 62.5s
+08:42:39 [INFO] [Fold 1/5] Epoch  9/10 | Train Loss: 0.1699, Acc: 98.76% | Val Loss: 0.1828, Acc: 98.32% | AccGap: +0.44% | |LossGap|: 0.0129 | PlainCE tr/val: 0.0327/0.0420 (|gap| 0.0094) | 62.6s
+08:43:41 [INFO] [Fold 1/5] Epoch 10/10 | Train Loss: 0.1691, Acc: 98.81% | Val Loss: 0.1822, Acc: 98.34% | AccGap: +0.47% | |LossGap|: 0.0132 | PlainCE tr/val: 0.0328/0.0423 (|gap| 0.0095) | 62.6s
+08:43:46 [INFO] Fold 1/5 Summary | Acc: 98.34% | BalAcc: 98.76% | Recall: 99.38% | FPR: 1.85% | MCC: 0.9409 (636.8s)
+08:44:51 [INFO] [Fold 2/5] Epoch  1/10 | Train Loss: 0.1795, Acc: 98.36% | Val Loss: 0.1891, Acc: 98.06% | AccGap: +0.30% | |LossGap|: 0.0096 | PlainCE tr/val: 0.0456/0.0507 (|gap| 0.0051) | 62.9s
+08:45:54 [INFO] [Fold 2/5] Epoch  2/10 | Train Loss: 0.1757, Acc: 98.41% | Val Loss: 0.1844, Acc: 98.14% | AccGap: +0.27% | |LossGap|: 0.0087 | PlainCE tr/val: 0.0422/0.0459 (|gap| 0.0036) | 62.6s
+08:46:56 [INFO] [Fold 2/5] Epoch  3/10 | Train Loss: 0.1740, Acc: 98.78% | Val Loss: 0.1815, Acc: 98.62% | AccGap: +0.16% | |LossGap|: 0.0075 | PlainCE tr/val: 0.0335/0.0357 (|gap| 0.0022) | 62.8s
+08:47:59 [INFO] [Fold 2/5] Epoch  4/10 | Train Loss: 0.1736, Acc: 98.74% | Val Loss: 0.1816, Acc: 98.59% | AccGap: +0.15% | |LossGap|: 0.0080 | PlainCE tr/val: 0.0342/0.0361 (|gap| 0.0019) | 62.7s
+08:49:02 [INFO] [Fold 2/5] Epoch  5/10 | Train Loss: 0.1698, Acc: 98.99% | Val Loss: 0.1785, Acc: 98.86% | AccGap: +0.13% | |LossGap|: 0.0087 | PlainCE tr/val: 0.0304/0.0326 (|gap| 0.0022) | 62.8s
+08:50:04 [INFO] [Fold 2/5] Epoch  6/10 | Train Loss: 0.1695, Acc: 98.95% | Val Loss: 0.1782, Acc: 98.82% | AccGap: +0.13% | |LossGap|: 0.0087 | PlainCE tr/val: 0.0296/0.0320 (|gap| 0.0023) | 62.7s
+08:51:07 [INFO] [Fold 2/5] Epoch  7/10 | Train Loss: 0.1705, Acc: 98.81% | Val Loss: 0.1794, Acc: 98.61% | AccGap: +0.20% | |LossGap|: 0.0088 | PlainCE tr/val: 0.0312/0.0338 (|gap| 0.0026) | 62.6s
+08:52:10 [INFO] [Fold 2/5] Epoch  8/10 | Train Loss: 0.1691, Acc: 98.87% | Val Loss: 0.1775, Acc: 98.72% | AccGap: +0.15% | |LossGap|: 0.0084 | PlainCE tr/val: 0.0299/0.0322 (|gap| 0.0023) | 62.6s
+08:53:13 [INFO] [Fold 2/5] Epoch  9/10 | Train Loss: 0.1718, Acc: 98.78% | Val Loss: 0.1814, Acc: 98.58% | AccGap: +0.21% | |LossGap|: 0.0095 | PlainCE tr/val: 0.0302/0.0331 (|gap| 0.0030) | 63.0s
+08:54:16 [INFO] [Fold 2/5] Epoch 10/10 | Train Loss: 0.1688, Acc: 98.87% | Val Loss: 0.1777, Acc: 98.71% | AccGap: +0.16% | |LossGap|: 0.0089 | PlainCE tr/val: 0.0297/0.0321 (|gap| 0.0024) | 62.9s
+08:54:20 [INFO] Fold 2/5 Summary | Acc: 98.86% | BalAcc: 98.68% | Recall: 98.42% | FPR: 1.05% | MCC: 0.9581 (633.3s)
+08:55:24 [INFO] [Fold 3/5] Epoch  1/10 | Train Loss: 0.1802, Acc: 98.43% | Val Loss: 0.1841, Acc: 98.47% | AccGap: -0.04% | |LossGap|: 0.0039 | PlainCE tr/val: 0.0443/0.0462 (|gap| 0.0018) | 63.1s
+08:56:27 [INFO] [Fold 3/5] Epoch  2/10 | Train Loss: 0.1794, Acc: 98.42% | Val Loss: 0.1843, Acc: 98.44% | AccGap: -0.02% | |LossGap|: 0.0048 | PlainCE tr/val: 0.0409/0.0431 (|gap| 0.0022) | 62.4s
+08:57:29 [INFO] [Fold 3/5] Epoch  3/10 | Train Loss: 0.1823, Acc: 98.34% | Val Loss: 0.1856, Acc: 98.42% | AccGap: -0.08% | |LossGap|: 0.0034 | PlainCE tr/val: 0.0441/0.0445 (|gap| 0.0004) | 62.6s
+08:58:32 [INFO] [Fold 3/5] Epoch  4/10 | Train Loss: 0.1826, Acc: 98.43% | Val Loss: 0.1868, Acc: 98.46% | AccGap: -0.02% | |LossGap|: 0.0041 | PlainCE tr/val: 0.0409/0.0421 (|gap| 0.0012) | 62.5s
+08:59:34 [INFO] [Fold 3/5] Epoch  5/10 | Train Loss: 0.1814, Acc: 98.46% | Val Loss: 0.1857, Acc: 98.48% | AccGap: -0.02% | |LossGap|: 0.0042 | PlainCE tr/val: 0.0382/0.0393 (|gap| 0.0011) | 62.3s
+09:00:37 [INFO] [Fold 3/5] Epoch  6/10 | Train Loss: 0.1758, Acc: 98.76% | Val Loss: 0.1811, Acc: 98.71% | AccGap: +0.05% | |LossGap|: 0.0053 | PlainCE tr/val: 0.0320/0.0340 (|gap| 0.0020) | 62.5s
+09:01:39 [INFO] [Fold 3/5] Epoch  7/10 | Train Loss: 0.1763, Acc: 98.60% | Val Loss: 0.1819, Acc: 98.56% | AccGap: +0.04% | |LossGap|: 0.0056 | PlainCE tr/val: 0.0348/0.0365 (|gap| 0.0017) | 62.4s
+09:02:42 [INFO] [Fold 3/5] Epoch  8/10 | Train Loss: 0.1754, Acc: 98.71% | Val Loss: 0.1814, Acc: 98.65% | AccGap: +0.06% | |LossGap|: 0.0060 | PlainCE tr/val: 0.0321/0.0343 (|gap| 0.0022) | 62.6s
+09:03:44 [INFO] [Fold 3/5] Epoch  9/10 | Train Loss: 0.1756, Acc: 98.66% | Val Loss: 0.1816, Acc: 98.62% | AccGap: +0.04% | |LossGap|: 0.0060 | PlainCE tr/val: 0.0324/0.0345 (|gap| 0.0021) | 62.5s
+09:04:47 [INFO] [Fold 3/5] Epoch 10/10 | Train Loss: 0.1744, Acc: 98.67% | Val Loss: 0.1802, Acc: 98.62% | AccGap: +0.05% | |LossGap|: 0.0058 | PlainCE tr/val: 0.0329/0.0348 (|gap| 0.0019) | 62.5s
+09:04:51 [INFO] Fold 3/5 Summary | Acc: 98.71% | BalAcc: 98.71% | Recall: 98.71% | FPR: 1.29% | MCC: 0.9556 (630.7s)
+09:05:56 [INFO] [Fold 4/5] Epoch  1/10 | Train Loss: 0.1829, Acc: 98.11% | Val Loss: 0.1823, Acc: 98.06% | AccGap: +0.05% | |LossGap|: 0.0006 | PlainCE tr/val: 0.0516/0.0524 (|gap| 0.0009) | 63.3s
+09:06:59 [INFO] [Fold 4/5] Epoch  2/10 | Train Loss: 0.1837, Acc: 98.10% | Val Loss: 0.1857, Acc: 97.92% | AccGap: +0.17% | |LossGap|: 0.0020 | PlainCE tr/val: 0.0499/0.0529 (|gap| 0.0030) | 62.9s
+09:08:02 [INFO] [Fold 4/5] Epoch  3/10 | Train Loss: 0.1821, Acc: 98.24% | Val Loss: 0.1845, Acc: 98.11% | AccGap: +0.13% | |LossGap|: 0.0023 | PlainCE tr/val: 0.0466/0.0494 (|gap| 0.0028) | 62.8s
+09:09:04 [INFO] [Fold 4/5] Epoch  4/10 | Train Loss: 0.1763, Acc: 98.45% | Val Loss: 0.1783, Acc: 98.43% | AccGap: +0.02% | |LossGap|: 0.0020 | PlainCE tr/val: 0.0398/0.0418 (|gap| 0.0020) | 62.7s
+09:10:07 [INFO] [Fold 4/5] Epoch  5/10 | Train Loss: 0.1845, Acc: 98.27% | Val Loss: 0.1867, Acc: 98.21% | AccGap: +0.06% | |LossGap|: 0.0023 | PlainCE tr/val: 0.0424/0.0448 (|gap| 0.0023) | 62.7s
+09:11:10 [INFO] [Fold 4/5] Epoch  6/10 | Train Loss: 0.1776, Acc: 98.43% | Val Loss: 0.1796, Acc: 98.43% | AccGap: -0.00% | |LossGap|: 0.0019 | PlainCE tr/val: 0.0377/0.0393 (|gap| 0.0016) | 62.8s
+09:12:13 [INFO] [Fold 4/5] Epoch  7/10 | Train Loss: 0.1797, Acc: 98.41% | Val Loss: 0.1816, Acc: 98.44% | AccGap: -0.03% | |LossGap|: 0.0019 | PlainCE tr/val: 0.0381/0.0393 (|gap| 0.0013) | 62.8s
+09:13:15 [INFO] [Fold 4/5] Epoch  8/10 | Train Loss: 0.1773, Acc: 98.62% | Val Loss: 0.1786, Acc: 98.66% | AccGap: -0.04% | |LossGap|: 0.0013 | PlainCE tr/val: 0.0342/0.0351 (|gap| 0.0009) | 62.8s
+09:14:18 [INFO] [Fold 4/5] Epoch  9/10 | Train Loss: 0.1763, Acc: 98.59% | Val Loss: 0.1779, Acc: 98.66% | AccGap: -0.07% | |LossGap|: 0.0016 | PlainCE tr/val: 0.0339/0.0347 (|gap| 0.0008) | 62.9s
+09:15:21 [INFO] [Fold 4/5] Epoch 10/10 | Train Loss: 0.1780, Acc: 98.49% | Val Loss: 0.1795, Acc: 98.54% | AccGap: -0.05% | |LossGap|: 0.0016 | PlainCE tr/val: 0.0354/0.0362 (|gap| 0.0008) | 62.8s
+09:15:25 [INFO] Fold 4/5 Summary | Acc: 98.66% | BalAcc: 99.01% | Recall: 99.55% | FPR: 1.52% | MCC: 0.9551 (633.8s)
+09:16:30 [INFO] [Fold 5/5] Epoch  1/10 | Train Loss: 0.1785, Acc: 98.65% | Val Loss: 0.1768, Acc: 98.80% | AccGap: -0.16% | |LossGap|: 0.0018 | PlainCE tr/val: 0.0404/0.0412 (|gap| 0.0008) | 63.1s
+09:17:32 [INFO] [Fold 5/5] Epoch  2/10 | Train Loss: 0.1800, Acc: 98.75% | Val Loss: 0.1852, Acc: 98.83% | AccGap: -0.07% | |LossGap|: 0.0051 | PlainCE tr/val: 0.0357/0.0406 (|gap| 0.0050) | 62.4s
+09:18:35 [INFO] [Fold 5/5] Epoch  3/10 | Train Loss: 0.1753, Acc: 98.91% | Val Loss: 0.1834, Acc: 98.90% | AccGap: +0.01% | |LossGap|: 0.0082 | PlainCE tr/val: 0.0320/0.0386 (|gap| 0.0065) | 62.3s
+09:19:37 [INFO] [Fold 5/5] Epoch  4/10 | Train Loss: 0.1751, Acc: 98.82% | Val Loss: 0.1846, Acc: 98.87% | AccGap: -0.04% | |LossGap|: 0.0095 | PlainCE tr/val: 0.0320/0.0390 (|gap| 0.0070) | 62.5s
+09:20:40 [INFO] [Fold 5/5] Epoch  5/10 | Train Loss: 0.1744, Acc: 99.17% | Val Loss: 0.1853, Acc: 98.85% | AccGap: +0.31% | |LossGap|: 0.0110 | PlainCE tr/val: 0.0288/0.0371 (|gap| 0.0084) | 62.6s
+09:21:43 [INFO] [Fold 5/5] Epoch  6/10 | Train Loss: 0.1742, Acc: 99.12% | Val Loss: 0.1868, Acc: 98.77% | AccGap: +0.35% | |LossGap|: 0.0126 | PlainCE tr/val: 0.0285/0.0382 (|gap| 0.0098) | 62.7s
+09:22:45 [INFO] [Fold 5/5] Epoch  7/10 | Train Loss: 0.1712, Acc: 99.19% | Val Loss: 0.1842, Acc: 98.81% | AccGap: +0.38% | |LossGap|: 0.0130 | PlainCE tr/val: 0.0274/0.0376 (|gap| 0.0103) | 62.6s
+09:23:48 [INFO] [Fold 5/5] Epoch  8/10 | Train Loss: 0.1722, Acc: 99.07% | Val Loss: 0.1853, Acc: 98.86% | AccGap: +0.21% | |LossGap|: 0.0131 | PlainCE tr/val: 0.0272/0.0373 (|gap| 0.0100) | 62.5s
+09:24:50 [INFO] [Fold 5/5] Epoch  9/10 | Train Loss: 0.1721, Acc: 99.06% | Val Loss: 0.1857, Acc: 98.85% | AccGap: +0.21% | |LossGap|: 0.0137 | PlainCE tr/val: 0.0272/0.0377 (|gap| 0.0105) | 62.5s
+09:25:53 [INFO] [Fold 5/5] Epoch 10/10 | Train Loss: 0.1715, Acc: 99.17% | Val Loss: 0.1854, Acc: 98.82% | AccGap: +0.35% | |LossGap|: 0.0139 | PlainCE tr/val: 0.0270/0.0377 (|gap| 0.0107) | 62.5s
+09:25:57 [INFO] Fold 5/5 Summary | Acc: 98.90% | BalAcc: 98.69% | Recall: 98.36% | FPR: 0.98% | MCC: 0.9626 (631.2s)
+
+======================================================================================
+5/5-FOLD STRATIFIED BLOCK-GROUPED CV SUMMARY (Train+Val Pool)
+======================================================================================
+  Accuracy          : 98.70% ± 0.22%
+  Balanced Accuracy : 98.77% ± 0.14%
+  Recall (TPR)      : 98.88% ± 0.55%
+  F1-Score          : 96.17% ± 0.73%
+  MCC               : 0.9545 ± 0.0081
+  Saved per-fold CSV: tcn_d_cv_results.csv
+  Saved epoch CSV   : tcn_d_cv_history.csv
+======================================================================================
+
+09:25:57 [INFO] Saved fitted MINMAX scaler to: tcn_d_scaler.joblib
+09:25:59 [INFO] Rare loss weights ON | benign=1.00 attack(mean, non-rare)=3.79 | Bot=11.36
+09:25:59 [INFO] Final TCN Architecture | Channels: [32, 64, 128, 128] | RF: 61 | Window: 30 | Params: 225,698
+09:27:06 [INFO] [Final] Epoch  1/10 | Train Loss: 0.1778, Acc: 98.43% | Val Loss: 0.1923, Acc: 96.96% | AccGap: +1.47% | |LossGap|: 0.0145 | PlainCE tr/val: 0.0519/0.0717 (|gap| 0.0198) | 66.4s
+09:27:06 [INFO]   -> Saved new best checkpoint to tcn_run_d_model.pt
+09:28:12 [INFO] [Final] Epoch  2/10 | Train Loss: 0.1782, Acc: 98.67% | Val Loss: 0.1910, Acc: 97.20% | AccGap: +1.47% | |LossGap|: 0.0128 | PlainCE tr/val: 0.0386/0.0561 (|gap| 0.0175) | 66.2s
+09:28:12 [INFO]   -> Saved new best checkpoint to tcn_run_d_model.pt
+09:29:18 [INFO] [Final] Epoch  3/10 | Train Loss: 0.1745, Acc: 98.68% | Val Loss: 0.1895, Acc: 97.19% | AccGap: +1.49% | |LossGap|: 0.0150 | PlainCE tr/val: 0.0385/0.0569 (|gap| 0.0185) | 66.4s
+09:30:25 [INFO] [Final] Epoch  4/10 | Train Loss: 0.1754, Acc: 98.72% | Val Loss: 0.1914, Acc: 97.19% | AccGap: +1.53% | |LossGap|: 0.0160 | PlainCE tr/val: 0.0354/0.0542 (|gap| 0.0189) | 66.3s
+09:31:31 [INFO] [Final] Epoch  5/10 | Train Loss: 0.1729, Acc: 98.76% | Val Loss: 0.1863, Acc: 97.27% | AccGap: +1.49% | |LossGap|: 0.0133 | PlainCE tr/val: 0.0344/0.0503 (|gap| 0.0159) | 66.1s
+09:31:31 [INFO]   -> Saved new best checkpoint to tcn_run_d_model.pt
+09:32:37 [INFO] [Final] Epoch  6/10 | Train Loss: 0.1744, Acc: 98.71% | Val Loss: 0.1913, Acc: 97.17% | AccGap: +1.54% | |LossGap|: 0.0169 | PlainCE tr/val: 0.0337/0.0536 (|gap| 0.0199) | 66.0s
+09:33:43 [INFO] [Final] Epoch  7/10 | Train Loss: 0.1738, Acc: 98.81% | Val Loss: 0.1909, Acc: 97.27% | AccGap: +1.54% | |LossGap|: 0.0171 | PlainCE tr/val: 0.0316/0.0510 (|gap| 0.0194) | 66.0s
+09:33:43 [INFO]   -> Saved new best checkpoint to tcn_run_d_model.pt
+09:34:49 [INFO] [Final] Epoch  8/10 | Train Loss: 0.1720, Acc: 98.85% | Val Loss: 0.1884, Acc: 97.32% | AccGap: +1.53% | |LossGap|: 0.0164 | PlainCE tr/val: 0.0310/0.0499 (|gap| 0.0190) | 65.9s
+09:34:49 [INFO]   -> Saved new best checkpoint to tcn_run_d_model.pt
+09:35:55 [INFO] [Final] Epoch  9/10 | Train Loss: 0.1720, Acc: 98.87% | Val Loss: 0.1883, Acc: 97.35% | AccGap: +1.52% | |LossGap|: 0.0163 | PlainCE tr/val: 0.0307/0.0494 (|gap| 0.0187) | 65.9s
+09:35:55 [INFO]   -> Saved new best checkpoint to tcn_run_d_model.pt
+09:37:01 [INFO] [Final] Epoch 10/10 | Train Loss: 0.1710, Acc: 98.86% | Val Loss: 0.1872, Acc: 97.33% | AccGap: +1.53% | |LossGap|: 0.0161 | PlainCE tr/val: 0.0304/0.0489 (|gap| 0.0186) | 65.9s
+09:37:01 [INFO] Gap targets | acc gap<0.50%: False | weighted-loss gap<0.02: True | plain-CE gap<0.02: True
+09:37:04 [INFO] Val threshold sweep (every 0.05 + best):
+     tau      acc%  recall%    fpr%      mcc     fp     fn
+    0.05    95.766    99.90   5.103   0.8732  10686     45
+    0.10    96.447    99.83   4.265   0.8910   8931     74
+    0.15    96.701    99.78   3.946   0.8978   8262     99
+    0.20    96.836    99.75   3.777   0.9015   7910    108
+    0.25    96.948    99.73   3.637   0.9046   7616    119
+    0.30    97.014    99.72   3.554   0.9064   7442    125
+    0.35    97.095    99.70   3.453   0.9087   7230    133
+    0.40    97.168    99.66   3.356   0.9107   7027    151
+    0.45    97.251    99.61   3.245   0.9130   6795    172
+    0.50    97.353    99.56   3.111   0.9159   6514    194
+    0.55    97.506    99.49   2.910   0.9202   6094    226
+    0.60    97.752    99.40   2.595   0.9273   5434    263
+    0.65    98.195    99.26   2.029   0.9405   4249    325
+    0.70    98.438    98.96   1.672   0.9478   3501    458
+    0.75    98.854    98.03   0.973   0.9606   2037    868
+    0.80    99.180    97.38   0.441   0.9714    923   1155
+    0.85    99.385    97.28   0.172   0.9785    361   1197
+    0.88    99.466    97.25   0.067   0.9813    141   1212
+    0.90    99.465    97.22   0.062   0.9813    130   1225
+    0.95    99.461    97.13   0.049   0.9812    103   1262
+09:37:04 [INFO] Validation Threshold Sweep Complete: Optimal Tau* = 0.88 (Metric: mcc)
+09:37:09 [INFO] Saved final metrics JSON to: tcn_d_run_metrics.json
+09:37:09 [INFO] Updated tcn_run_d_model.pt with scaler_params, architecture, and optimal_tau=0.8800
+
+==========================================================================================
+PART 1: OVERALL EXACT-TYPE ACCURACY
+==========================================================================================
+  Overall Model Accuracy (Baseline tau=0.50):                 99.05%
+  Overall Model Accuracy (Recall-Tuned tau*=0.880):           98.98%
+==========================================================================================
+PART 2: BINARY INTRUSION DETECTION (IS_ATTACK ONLY)
+==========================================================================================
+  Metric Description                   |   Default (tau = 0.50) | Recall-Tuned (tau* = 0.880)
+------------------------------------------------------------------------------------------
+  Attack Detection Rate (Recall / TPR) |                 99.21% |                   93.97%
+  Miss Rate (FNR - Undetected Attacks) |                  0.79% |                    6.03%
+  False Alarm Rate (FPR / FAR)         |                  0.98% |                    0.06%
+  Specificity (TNR - Normal Allowed)   |                 99.02% |                   99.94%
+  Precision (PPV)                      |                 95.07% |                   99.65%
+  F2-Score (Recall-Biased)             |                 98.35% |                   95.05%
+  Overall Accuracy                     |                 99.05% |                   98.98%
+  Balanced Accuracy                    |                 99.11% |                   96.95%
+  Matthews Correlation Coeff (MCC)     |                0.9656  |                  0.9618 
+------------------------------------------------------------------------------------------
+  CONFUSION MATRIX COUNTS:
+  -> True Positives  (TP) :    80,341              |      76,094
+  -> True Negatives  (TN) :   418,803              |     422,705
+  -> False Positives (FP) :     4,166              |         264
+  -> False Negatives (FN) :       639              |       4,886
+==========================================================================================
+
+==========================================================================================
+PART 3: TEST SET MISSED ATTACK (FN) BREAKDOWN BY ATTACK CATEGORY
+==========================================================================================
+  Attack Category                |   Test Total |  Missed (FN) |   Detection Rate |  Det@0.50 | MeanP(atk)
+------------------------------------------------------------------------------------------
+  Bot                            |          574 |          329 |           42.68% |    72.65% |      0.684
+  DoS GoldenEye                  |        2,326 |           10 |           99.57% |   100.00% |      0.988
+  DoS Hulk                       |       42,622 |          306 |           99.28% |    99.34% |      0.984
+  DoS Slowhttptest               |          759 |           40 |           94.73% |    96.57% |      0.956
+  DoS slowloris                  |          994 |           34 |           96.58% |    97.69% |      0.968
+  FTP-Patator                    |        1,697 |          119 |           92.99% |    95.40% |      0.940
+  Heartbleed                     |            2 |            2 |            0.00% |     0.00% |      0.016
+  Infiltration                   |            6 |            6 |            0.00% |     0.00% |      0.011
+  PortScan                       |       30,592 |        3,971 |           87.02% |    99.87% |      0.953
+  SSH-Patator                    |        1,047 |           45 |           95.70% |    98.76% |      0.972
+  Web Attack - Brute Force       |          240 |           20 |           91.67% |    95.00% |      0.937
+  Web Attack - XSS               |          121 |            4 |           96.69% |   100.00% |      0.975
+==========================================================================================
+
+09:37:10 [WARNING] ONNX export skipped/failed (Module onnx is not installed!). Run '!pip install -q onnx onnxruntime' first.
+09:37:10 [INFO] Saved standalone deployment config to: tcn_d_deploy_config.json
+09:37:10 [INFO] Created deployment bundle: tcn_d_deploy_bundle.zip (1.51 MB)

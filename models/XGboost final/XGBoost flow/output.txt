@@ -1,0 +1,87 @@
+17:06:24 [INFO] Loading XGBoost Dataset from: /content/11_21_15_5_dataset_fixed120s.csv
+XGBoost version: 3.4.1
+Optuna version:  5.1.0
+Active device:   CPU | CPU Threads: ALL (-1)
+17:06:48 [INFO] Loaded CSV with shape (2600904, 22) in 24.14s
+17:06:54 [INFO] Using Contiguous Block Split (block=2000, window=30, 70%/10%/20%, Seed: 42)...
+17:06:54 [INFO] Dataset Split: 1792514 Train | 256230 Val | 514431 Test | Classes: ['BENIGN', 'ATTACK']
+17:06:54 [INFO] [AUGMENT] Added 4000 thin scan rows to Train only -> 1796514 rows
+17:06:56 [INFO] Saved fitted MINMAX scaler to: xgboost_scaler.joblib
+17:07:34 [INFO] [SMOTE] Resampled Train: 1796514 -> 2220003 in 37.25s
+17:07:34 [INFO] ================================================================================
+17:07:34 [INFO] STARTING OPTUNA HYPERPARAMETER OPTIMIZATION (20 Trials)
+17:07:34 [INFO] ================================================================================
+17:07:51 [INFO] [Optuna Trial  1/20] Val BalAcc: 99.65% | Acc: 99.42% | depth=7 | lr=0.2133 | mcw=1.6 | pw=2.70 | trees=25 (17.5s)
+17:08:19 [INFO] [Optuna Trial  2/20] Val BalAcc: 99.65% | Acc: 99.45% | depth=9 | lr=0.0977 | mcw=12.1 | pw=0.90 | trees=48 (28.3s)
+17:09:05 [INFO] [Optuna Trial  3/20] Val BalAcc: 99.95% | Acc: 99.93% | depth=6 | lr=0.0541 | mcw=6.3 | pw=1.40 | trees=150 (45.6s)
+17:09:57 [INFO] [Optuna Trial  4/20] Val BalAcc: 99.91% | Acc: 99.93% | depth=8 | lr=0.1252 | mcw=5.9 | pw=0.90 | trees=150 (52.2s)
+17:10:33 [INFO] [Optuna Trial  5/20] Val BalAcc: 99.86% | Acc: 99.79% | depth=4 | lr=0.2121 | mcw=2.5 | pw=1.60 | trees=150 (35.4s)
+17:11:16 [INFO] [Optuna Trial  6/20] Val BalAcc: 99.36% | Acc: 99.24% | depth=5 | lr=0.0492 | mcw=2.2 | pw=1.80 | trees=150 (43.1s)
+17:12:03 [INFO] [Optuna Trial  7/20] Val BalAcc: 99.63% | Acc: 99.41% | depth=8 | lr=0.0181 | mcw=16.7 | pw=2.80 | trees=150 (46.7s)
+17:12:42 [INFO] [Optuna Trial  8/20] Val BalAcc: 98.60% | Acc: 98.73% | depth=4 | lr=0.0188 | mcw=3.2 | pw=1.40 | trees=150 (39.5s)
+17:13:26 [INFO] [Optuna Trial  9/20] Val BalAcc: 99.65% | Acc: 99.46% | depth=6 | lr=0.0574 | mcw=1.3 | pw=1.00 | trees=150 (44.1s)
+17:14:05 [INFO] [Optuna Trial 10/20] Val BalAcc: 99.88% | Acc: 99.86% | depth=4 | lr=0.1380 | mcw=10.1 | pw=0.80 | trees=150 (38.4s)
+17:14:44 [INFO] [Optuna Trial 11/20] Val BalAcc: 99.95% | Acc: 99.95% | depth=4 | lr=0.1675 | mcw=7.1 | pw=1.50 | trees=150 (38.9s)
+17:15:26 [INFO] [Optuna Trial 12/20] Val BalAcc: 99.96% | Acc: 99.95% | depth=5 | lr=0.1323 | mcw=10.0 | pw=1.70 | trees=150 (42.3s)
+17:16:05 [INFO] [Optuna Trial 13/20] Val BalAcc: 99.94% | Acc: 99.93% | depth=4 | lr=0.1611 | mcw=13.1 | pw=1.60 | trees=150 (38.7s)
+17:16:42 [INFO] [Optuna Trial 14/20] Val BalAcc: 99.96% | Acc: 99.96% | depth=4 | lr=0.2447 | mcw=6.4 | pw=2.10 | trees=150 (37.6s)
+17:18:04 [INFO] [Optuna Trial 15/20] Val BalAcc: 99.95% | Acc: 99.94% | depth=4 | lr=0.2182 | mcw=6.8 | pw=1.70 | trees=150 (82.2s)
+17:18:53 [INFO] [Optuna Trial 16/20] Val BalAcc: 99.96% | Acc: 99.95% | depth=7 | lr=0.0921 | mcw=4.6 | pw=2.50 | trees=150 (48.2s)
+17:19:37 [INFO] [Optuna Trial 17/20] Val BalAcc: 99.96% | Acc: 99.95% | depth=5 | lr=0.1858 | mcw=6.1 | pw=2.50 | trees=150 (44.3s)
+17:20:26 [INFO] [Optuna Trial 18/20] Val BalAcc: 99.97% | Acc: 99.97% | depth=7 | lr=0.1897 | mcw=12.9 | pw=2.80 | trees=150 (48.7s)
+17:21:14 [INFO] [Optuna Trial 19/20] Val BalAcc: 99.96% | Acc: 99.96% | depth=8 | lr=0.1560 | mcw=14.3 | pw=2.90 | trees=149 (48.4s)
+17:21:58 [INFO] [Optuna Trial 20/20] Val BalAcc: 99.96% | Acc: 99.94% | depth=6 | lr=0.1133 | mcw=7.7 | pw=2.70 | trees=150 (44.3s)
+17:21:58 [INFO] ===========================================================================
+17:21:58 [INFO] Starting 5-Fold Block-Grouped CV with Optuna-Optimized Hyperparameters
+17:21:58 [INFO] ===========================================================================
+
+======================================================================================
+OPTUNA HYPERPARAMETER OPTIMIZATION COMPLETE (864.7s)
+======================================================================================
+  Best Trial (#18)   : Val BalAcc = 99.97%
+  Best max_depth        : 7
+  Best learning_rate    : 0.18972
+  Best subsample        : 0.95000
+  Best colsample_bytree : 0.60000
+  Best min_child_weight : 12.87688
+  Best reg_alpha        : 0.00096
+  Best reg_lambda       : 2.18707
+  Best pos_weight_boost : 2.80000
+  Saved Trials CSV      : xgboost_optuna_trials.csv
+======================================================================================
+
+17:22:52 [INFO] Fold 1/5 | TrainAcc: 99.94% | ValAcc: 99.56% | BalAcc: 99.60% | Recall: 99.56% | FPR: 0.46% (53.5s)
+17:24:29 [INFO] Fold 2/5 | TrainAcc: 99.92% | ValAcc: 99.97% | BalAcc: 99.98% | Recall: 99.97% | FPR: 0.04% (96.3s)
+17:25:46 [INFO] Fold 3/5 | TrainAcc: 99.92% | ValAcc: 99.91% | BalAcc: 99.83% | Recall: 99.91% | FPR: 0.05% (76.7s)
+17:27:23 [INFO] Fold 4/5 | TrainAcc: 99.92% | ValAcc: 99.95% | BalAcc: 99.93% | Recall: 99.95% | FPR: 0.04% (97.4s)
+17:28:44 [INFO] Fold 5/5 | TrainAcc: 99.92% | ValAcc: 99.87% | BalAcc: 99.75% | Recall: 99.87% | FPR: 0.07% (80.8s)
+17:28:45 [INFO] Training Final XGBoost with Optuna Params on CPU...
+[0]	validation_0-error:0.66667	validation_0-logloss:0.66128	validation_1-error:0.84190	validation_1-logloss:0.76641
+[15]	validation_0-error:0.00191	validation_0-logloss:0.03647	validation_1-error:0.00240	validation_1-logloss:0.04320
+[30]	validation_0-error:0.00120	validation_0-logloss:0.00738	validation_1-error:0.00507	validation_1-logloss:0.01120
+[45]	validation_0-error:0.00094	validation_0-logloss:0.00426	validation_1-error:0.00185	validation_1-logloss:0.00605
+[60]	validation_0-error:0.00085	validation_0-logloss:0.00318	validation_1-error:0.00119	validation_1-logloss:0.00386
+[75]	validation_0-error:0.00079	validation_0-logloss:0.00263	validation_1-error:0.00096	validation_1-logloss:0.00315
+[90]	validation_0-error:0.00074	validation_0-logloss:0.00232	validation_1-error:0.00066	validation_1-logloss:0.00242
+[105]	validation_0-error:0.00071	validation_0-logloss:0.00213	validation_1-error:0.00054	validation_1-logloss:0.00199
+[120]	validation_0-error:0.00069	validation_0-logloss:0.00202	validation_1-error:0.00050	validation_1-logloss:0.00174
+[135]	validation_0-error:0.00068	validation_0-logloss:0.00193	validation_1-error:0.00048	validation_1-logloss:0.00160
+[150]	validation_0-error:0.00067	validation_0-logloss:0.00187	validation_1-error:0.00046	validation_1-logloss:0.00151
+[165]	validation_0-error:0.00066	validation_0-logloss:0.00182	validation_1-error:0.00046	validation_1-logloss:0.00144
+[180]	validation_0-error:0.00066	validation_0-logloss:0.00178	validation_1-error:0.00044	validation_1-logloss:0.00139
+[195]	validation_0-error:0.00065	validation_0-logloss:0.00174	validation_1-error:0.00044	validation_1-logloss:0.00133
+[199]	validation_0-error:0.00065	validation_0-logloss:0.00173	validation_1-error:0.00042	validation_1-logloss:0.00132
+17:30:04 [INFO] Final fit completed in 78.87s (Best Tree: #198)
+17:30:06 [INFO] Optimal Threshold (tau*): 0.4100 (Metric: balanced_acc)
+
+==========================================================================================
+TEST RESULTS | Default (tau=0.50) vs Tuned (tau*=0.410)
+==========================================================================================
+  Accuracy          : 99.97%  |  99.97%
+  Recall (TPR)      : 99.96%  |  99.97%
+  False Alarm (FPR) : 0.03%  |  0.03%
+  Balanced Accuracy : 99.96%  |  99.97%
+  Precision (PPV)   : 99.81%  |  99.79%
+  MCC               : 0.9986  |  0.9986
+==========================================================================================
+17:30:10 [INFO] Created deployment bundle: xgboost_deploy_bundle.zip

@@ -1,0 +1,3 @@
+Fold,Train Accuracy (%),Accuracy (%),Precision (%),Recall (%),F1-Score (%),Balanced Accuracy (%),FPR (%)
+Mean,99.9275,99.8609,99.8625,99.8609,99.8613,99.8376,0.1269
+Std,0.0064,0.1665,0.163,0.1665,0.1657,0.1271,0.1983

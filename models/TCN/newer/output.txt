@@ -1,0 +1,401 @@
+17:35:44 [INFO] Using device: cuda
+--- Logging error ---
+Traceback (most recent call last):
+  File "/usr/lib/python3.13/logging/__init__.py", line 1151, in emit
+    msg = self.format(record)
+  File "/usr/lib/python3.13/logging/__init__.py", line 999, in format
+    return fmt.format(record)
+           ~~~~~~~~~~^^^^^^^^
+  File "/usr/lib/python3.13/logging/__init__.py", line 712, in format
+    record.message = record.getMessage()
+                     ~~~~~~~~~~~~~~~~~^^
+  File "/usr/lib/python3.13/logging/__init__.py", line 400, in getMessage
+    msg = msg % self.args
+          ~~~~^~~~~~~~~~~
+ValueError: unsupported format character ',' (0x2c) at index 23
+Call stack:
+  File "<frozen runpy>", line 203, in _run_module_as_main
+  File "<frozen runpy>", line 88, in _run_code
+  File "/usr/local/lib/python3.13/dist-packages/colab_kernel_launcher.py", line 37, in <module>
+    ColabKernelApp.launch_instance()
+  File "/usr/local/lib/python3.13/dist-packages/traitlets/config/application.py", line 992, in launch_instance
+    app.start()
+  File "/usr/local/lib/python3.13/dist-packages/ipykernel/kernelapp.py", line 712, in start
+    self.io_loop.start()
+  File "/usr/local/lib/python3.13/dist-packages/tornado/platform/asyncio.py", line 203, in start
+    self.asyncio_loop.run_forever()
+  File "/usr/lib/python3.13/asyncio/base_events.py", line 684, in run_forever
+    self._run_once()
+  File "/usr/lib/python3.13/asyncio/base_events.py", line 2061, in _run_once
+    handle._run()
+  File "/usr/lib/python3.13/asyncio/events.py", line 89, in _run
+    self._context.run(self._callback, *self._args)
+  File "/usr/local/lib/python3.13/dist-packages/ipykernel/kernelbase.py", line 510, in dispatch_queue
+    await self.process_one()
+  File "/usr/local/lib/python3.13/dist-packages/ipykernel/kernelbase.py", line 499, in process_one
+    await dispatch(*args)
+  File "/usr/local/lib/python3.13/dist-packages/ipykernel/kernelbase.py", line 406, in dispatch_shell
+    await result
+  File "/usr/local/lib/python3.13/dist-packages/ipykernel/kernelbase.py", line 730, in execute_request
+    reply_content = await reply_content
+  File "/usr/local/lib/python3.13/dist-packages/ipykernel/ipkernel.py", line 383, in do_execute
+    res = shell.run_cell(
+  File "/usr/local/lib/python3.13/dist-packages/ipykernel/zmqshell.py", line 528, in run_cell
+    return super().run_cell(*args, **kwargs)
+  File "/usr/local/lib/python3.13/dist-packages/IPython/core/interactiveshell.py", line 2975, in run_cell
+    result = self._run_cell(
+  File "/usr/local/lib/python3.13/dist-packages/IPython/core/interactiveshell.py", line 3030, in _run_cell
+    return runner(coro)
+  File "/usr/local/lib/python3.13/dist-packages/IPython/core/async_helpers.py", line 78, in _pseudo_sync_runner
+    coro.send(None)
+  File "/usr/local/lib/python3.13/dist-packages/IPython/core/interactiveshell.py", line 3257, in run_cell_async
+    has_raised = await self.run_ast_nodes(code_ast.body, cell_name,
+  File "/usr/local/lib/python3.13/dist-packages/IPython/core/interactiveshell.py", line 3473, in run_ast_nodes
+    if (await self.run_code(code, result,  async_=asy)):
+  File "/usr/local/lib/python3.13/dist-packages/IPython/core/interactiveshell.py", line 3553, in run_code
+    exec(code_obj, self.user_global_ns, self.user_ns)
+  File "/tmp/ipykernel_475/1584210270.py", line 441, in <cell line: 0>
+    X_raw, y_all = load_packet_npz_dataset(NPZ_DIR)
+  File "/tmp/ipykernel_475/1584210270.py", line 116, in load_packet_npz_dataset
+    logger.info("Loaded %-15s | flows=%9,d | attacks=%8,d | benign=%9,d",
+Message: 'Loaded %-15s | flows=%9,d | attacks=%8,d | benign=%9,d'
+Arguments: ('monday.npz', 249033, 0, 249033)
+--- Logging error ---
+Traceback (most recent call last):
+  File "/usr/lib/python3.13/logging/__init__.py", line 1151, in emit
+    msg = self.format(record)
+  File "/usr/lib/python3.13/logging/__init__.py", line 999, in format
+    return fmt.format(record)
+           ~~~~~~~~~~^^^^^^^^
+  File "/usr/lib/python3.13/logging/__init__.py", line 712, in format
+    record.message = record.getMessage()
+                     ~~~~~~~~~~~~~~~~~^^
+  File "/usr/lib/python3.13/logging/__init__.py", line 400, in getMessage
+    msg = msg % self.args
+          ~~~~^~~~~~~~~~~
+ValueError: unsupported format character ',' (0x2c) at index 23
+Call stack:
+  File "<frozen runpy>", line 203, in _run_module_as_main
+  File "<frozen runpy>", line 88, in _run_code
+  File "/usr/local/lib/python3.13/dist-packages/colab_kernel_launcher.py", line 37, in <module>
+    ColabKernelApp.launch_instance()
+  File "/usr/local/lib/python3.13/dist-packages/traitlets/config/application.py", line 992, in launch_instance
+    app.start()
+  File "/usr/local/lib/python3.13/dist-packages/ipykernel/kernelapp.py", line 712, in start
+    self.io_loop.start()
+  File "/usr/local/lib/python3.13/dist-packages/tornado/platform/asyncio.py", line 203, in start
+    self.asyncio_loop.run_forever()
+  File "/usr/lib/python3.13/asyncio/base_events.py", line 684, in run_forever
+    self._run_once()
+  File "/usr/lib/python3.13/asyncio/base_events.py", line 2061, in _run_once
+    handle._run()
+  File "/usr/lib/python3.13/asyncio/events.py", line 89, in _run
+    self._context.run(self._callback, *self._args)
+  File "/usr/local/lib/python3.13/dist-packages/ipykernel/kernelbase.py", line 510, in dispatch_queue
+    await self.process_one()
+  File "/usr/local/lib/python3.13/dist-packages/ipykernel/kernelbase.py", line 499, in process_one
+    await dispatch(*args)
+  File "/usr/local/lib/python3.13/dist-packages/ipykernel/kernelbase.py", line 406, in dispatch_shell
+    await result
+  File "/usr/local/lib/python3.13/dist-packages/ipykernel/kernelbase.py", line 730, in execute_request
+    reply_content = await reply_content
+  File "/usr/local/lib/python3.13/dist-packages/ipykernel/ipkernel.py", line 383, in do_execute
+    res = shell.run_cell(
+  File "/usr/local/lib/python3.13/dist-packages/ipykernel/zmqshell.py", line 528, in run_cell
+    return super().run_cell(*args, **kwargs)
+  File "/usr/local/lib/python3.13/dist-packages/IPython/core/interactiveshell.py", line 2975, in run_cell
+    result = self._run_cell(
+  File "/usr/local/lib/python3.13/dist-packages/IPython/core/interactiveshell.py", line 3030, in _run_cell
+    return runner(coro)
+  File "/usr/local/lib/python3.13/dist-packages/IPython/core/async_helpers.py", line 78, in _pseudo_sync_runner
+    coro.send(None)
+  File "/usr/local/lib/python3.13/dist-packages/IPython/core/interactiveshell.py", line 3257, in run_cell_async
+    has_raised = await self.run_ast_nodes(code_ast.body, cell_name,
+  File "/usr/local/lib/python3.13/dist-packages/IPython/core/interactiveshell.py", line 3473, in run_ast_nodes
+    if (await self.run_code(code, result,  async_=asy)):
+  File "/usr/local/lib/python3.13/dist-packages/IPython/core/interactiveshell.py", line 3553, in run_code
+    exec(code_obj, self.user_global_ns, self.user_ns)
+  File "/tmp/ipykernel_475/1584210270.py", line 441, in <cell line: 0>
+    X_raw, y_all = load_packet_npz_dataset(NPZ_DIR)
+  File "/tmp/ipykernel_475/1584210270.py", line 116, in load_packet_npz_dataset
+    logger.info("Loaded %-15s | flows=%9,d | attacks=%8,d | benign=%9,d",
+Message: 'Loaded %-15s | flows=%9,d | attacks=%8,d | benign=%9,d'
+Arguments: ('tuesday.npz', 211593, 6970, 204623)
+--- Logging error ---
+Traceback (most recent call last):
+  File "/usr/lib/python3.13/logging/__init__.py", line 1151, in emit
+    msg = self.format(record)
+  File "/usr/lib/python3.13/logging/__init__.py", line 999, in format
+    return fmt.format(record)
+           ~~~~~~~~~~^^^^^^^^
+  File "/usr/lib/python3.13/logging/__init__.py", line 712, in format
+    record.message = record.getMessage()
+                     ~~~~~~~~~~~~~~~~~^^
+  File "/usr/lib/python3.13/logging/__init__.py", line 400, in getMessage
+    msg = msg % self.args
+          ~~~~^~~~~~~~~~~
+ValueError: unsupported format character ',' (0x2c) at index 23
+Call stack:
+  File "<frozen runpy>", line 203, in _run_module_as_main
+  File "<frozen runpy>", line 88, in _run_code
+  File "/usr/local/lib/python3.13/dist-packages/colab_kernel_launcher.py", line 37, in <module>
+    ColabKernelApp.launch_instance()
+  File "/usr/local/lib/python3.13/dist-packages/traitlets/config/application.py", line 992, in launch_instance
+    app.start()
+  File "/usr/local/lib/python3.13/dist-packages/ipykernel/kernelapp.py", line 712, in start
+    self.io_loop.start()
+  File "/usr/local/lib/python3.13/dist-packages/tornado/platform/asyncio.py", line 203, in start
+    self.asyncio_loop.run_forever()
+  File "/usr/lib/python3.13/asyncio/base_events.py", line 684, in run_forever
+    self._run_once()
+  File "/usr/lib/python3.13/asyncio/base_events.py", line 2061, in _run_once
+    handle._run()
+  File "/usr/lib/python3.13/asyncio/events.py", line 89, in _run
+    self._context.run(self._callback, *self._args)
+  File "/usr/local/lib/python3.13/dist-packages/ipykernel/kernelbase.py", line 510, in dispatch_queue
+    await self.process_one()
+  File "/usr/local/lib/python3.13/dist-packages/ipykernel/kernelbase.py", line 499, in process_one
+    await dispatch(*args)
+  File "/usr/local/lib/python3.13/dist-packages/ipykernel/kernelbase.py", line 406, in dispatch_shell
+    await result
+  File "/usr/local/lib/python3.13/dist-packages/ipykernel/kernelbase.py", line 730, in execute_request
+    reply_content = await reply_content
+  File "/usr/local/lib/python3.13/dist-packages/ipykernel/ipkernel.py", line 383, in do_execute
+    res = shell.run_cell(
+  File "/usr/local/lib/python3.13/dist-packages/ipykernel/zmqshell.py", line 528, in run_cell
+    return super().run_cell(*args, **kwargs)
+  File "/usr/local/lib/python3.13/dist-packages/IPython/core/interactiveshell.py", line 2975, in run_cell
+    result = self._run_cell(
+  File "/usr/local/lib/python3.13/dist-packages/IPython/core/interactiveshell.py", line 3030, in _run_cell
+    return runner(coro)
+  File "/usr/local/lib/python3.13/dist-packages/IPython/core/async_helpers.py", line 78, in _pseudo_sync_runner
+    coro.send(None)
+  File "/usr/local/lib/python3.13/dist-packages/IPython/core/interactiveshell.py", line 3257, in run_cell_async
+    has_raised = await self.run_ast_nodes(code_ast.body, cell_name,
+  File "/usr/local/lib/python3.13/dist-packages/IPython/core/interactiveshell.py", line 3473, in run_ast_nodes
+    if (await self.run_code(code, result,  async_=asy)):
+  File "/usr/local/lib/python3.13/dist-packages/IPython/core/interactiveshell.py", line 3553, in run_code
+    exec(code_obj, self.user_global_ns, self.user_ns)
+  File "/tmp/ipykernel_475/1584210270.py", line 441, in <cell line: 0>
+    X_raw, y_all = load_packet_npz_dataset(NPZ_DIR)
+  File "/tmp/ipykernel_475/1584210270.py", line 116, in load_packet_npz_dataset
+    logger.info("Loaded %-15s | flows=%9,d | attacks=%8,d | benign=%9,d",
+Message: 'Loaded %-15s | flows=%9,d | attacks=%8,d | benign=%9,d'
+Arguments: ('wednesday.npz', 226669, 14119, 212550)
+--- Logging error ---
+Traceback (most recent call last):
+  File "/usr/lib/python3.13/logging/__init__.py", line 1151, in emit
+    msg = self.format(record)
+  File "/usr/lib/python3.13/logging/__init__.py", line 999, in format
+    return fmt.format(record)
+           ~~~~~~~~~~^^^^^^^^
+  File "/usr/lib/python3.13/logging/__init__.py", line 712, in format
+    record.message = record.getMessage()
+                     ~~~~~~~~~~~~~~~~~^^
+  File "/usr/lib/python3.13/logging/__init__.py", line 400, in getMessage
+    msg = msg % self.args
+          ~~~~^~~~~~~~~~~
+ValueError: unsupported format character ',' (0x2c) at index 23
+Call stack:
+  File "<frozen runpy>", line 203, in _run_module_as_main
+  File "<frozen runpy>", line 88, in _run_code
+  File "/usr/local/lib/python3.13/dist-packages/colab_kernel_launcher.py", line 37, in <module>
+    ColabKernelApp.launch_instance()
+  File "/usr/local/lib/python3.13/dist-packages/traitlets/config/application.py", line 992, in launch_instance
+    app.start()
+  File "/usr/local/lib/python3.13/dist-packages/ipykernel/kernelapp.py", line 712, in start
+    self.io_loop.start()
+  File "/usr/local/lib/python3.13/dist-packages/tornado/platform/asyncio.py", line 203, in start
+    self.asyncio_loop.run_forever()
+  File "/usr/lib/python3.13/asyncio/base_events.py", line 684, in run_forever
+    self._run_once()
+  File "/usr/lib/python3.13/asyncio/base_events.py", line 2061, in _run_once
+    handle._run()
+  File "/usr/lib/python3.13/asyncio/events.py", line 89, in _run
+    self._context.run(self._callback, *self._args)
+  File "/usr/local/lib/python3.13/dist-packages/ipykernel/kernelbase.py", line 510, in dispatch_queue
+    await self.process_one()
+  File "/usr/local/lib/python3.13/dist-packages/ipykernel/kernelbase.py", line 499, in process_one
+    await dispatch(*args)
+  File "/usr/local/lib/python3.13/dist-packages/ipykernel/kernelbase.py", line 406, in dispatch_shell
+    await result
+  File "/usr/local/lib/python3.13/dist-packages/ipykernel/kernelbase.py", line 730, in execute_request
+    reply_content = await reply_content
+  File "/usr/local/lib/python3.13/dist-packages/ipykernel/ipkernel.py", line 383, in do_execute
+    res = shell.run_cell(
+  File "/usr/local/lib/python3.13/dist-packages/ipykernel/zmqshell.py", line 528, in run_cell
+    return super().run_cell(*args, **kwargs)
+  File "/usr/local/lib/python3.13/dist-packages/IPython/core/interactiveshell.py", line 2975, in run_cell
+    result = self._run_cell(
+  File "/usr/local/lib/python3.13/dist-packages/IPython/core/interactiveshell.py", line 3030, in _run_cell
+    return runner(coro)
+  File "/usr/local/lib/python3.13/dist-packages/IPython/core/async_helpers.py", line 78, in _pseudo_sync_runner
+    coro.send(None)
+  File "/usr/local/lib/python3.13/dist-packages/IPython/core/interactiveshell.py", line 3257, in run_cell_async
+    has_raised = await self.run_ast_nodes(code_ast.body, cell_name,
+  File "/usr/local/lib/python3.13/dist-packages/IPython/core/interactiveshell.py", line 3473, in run_ast_nodes
+    if (await self.run_code(code, result,  async_=asy)):
+  File "/usr/local/lib/python3.13/dist-packages/IPython/core/interactiveshell.py", line 3553, in run_code
+    exec(code_obj, self.user_global_ns, self.user_ns)
+  File "/tmp/ipykernel_475/1584210270.py", line 441, in <cell line: 0>
+    X_raw, y_all = load_packet_npz_dataset(NPZ_DIR)
+  File "/tmp/ipykernel_475/1584210270.py", line 116, in load_packet_npz_dataset
+    logger.info("Loaded %-15s | flows=%9,d | attacks=%8,d | benign=%9,d",
+Message: 'Loaded %-15s | flows=%9,d | attacks=%8,d | benign=%9,d'
+Arguments: ('thursday.npz', 258525, 2060, 256465)
+--- Logging error ---
+Traceback (most recent call last):
+  File "/usr/lib/python3.13/logging/__init__.py", line 1151, in emit
+    msg = self.format(record)
+  File "/usr/lib/python3.13/logging/__init__.py", line 999, in format
+    return fmt.format(record)
+           ~~~~~~~~~~^^^^^^^^
+  File "/usr/lib/python3.13/logging/__init__.py", line 712, in format
+    record.message = record.getMessage()
+                     ~~~~~~~~~~~~~~~~~^^
+  File "/usr/lib/python3.13/logging/__init__.py", line 400, in getMessage
+    msg = msg % self.args
+          ~~~~^~~~~~~~~~~
+ValueError: unsupported format character ',' (0x2c) at index 23
+Call stack:
+  File "<frozen runpy>", line 203, in _run_module_as_main
+  File "<frozen runpy>", line 88, in _run_code
+  File "/usr/local/lib/python3.13/dist-packages/colab_kernel_launcher.py", line 37, in <module>
+    ColabKernelApp.launch_instance()
+  File "/usr/local/lib/python3.13/dist-packages/traitlets/config/application.py", line 992, in launch_instance
+    app.start()
+  File "/usr/local/lib/python3.13/dist-packages/ipykernel/kernelapp.py", line 712, in start
+    self.io_loop.start()
+  File "/usr/local/lib/python3.13/dist-packages/tornado/platform/asyncio.py", line 203, in start
+    self.asyncio_loop.run_forever()
+  File "/usr/lib/python3.13/asyncio/base_events.py", line 684, in run_forever
+    self._run_once()
+  File "/usr/lib/python3.13/asyncio/base_events.py", line 2061, in _run_once
+    handle._run()
+  File "/usr/lib/python3.13/asyncio/events.py", line 89, in _run
+    self._context.run(self._callback, *self._args)
+  File "/usr/local/lib/python3.13/dist-packages/ipykernel/kernelbase.py", line 510, in dispatch_queue
+    await self.process_one()
+  File "/usr/local/lib/python3.13/dist-packages/ipykernel/kernelbase.py", line 499, in process_one
+    await dispatch(*args)
+  File "/usr/local/lib/python3.13/dist-packages/ipykernel/kernelbase.py", line 406, in dispatch_shell
+    await result
+  File "/usr/local/lib/python3.13/dist-packages/ipykernel/kernelbase.py", line 730, in execute_request
+    reply_content = await reply_content
+  File "/usr/local/lib/python3.13/dist-packages/ipykernel/ipkernel.py", line 383, in do_execute
+    res = shell.run_cell(
+  File "/usr/local/lib/python3.13/dist-packages/ipykernel/zmqshell.py", line 528, in run_cell
+    return super().run_cell(*args, **kwargs)
+  File "/usr/local/lib/python3.13/dist-packages/IPython/core/interactiveshell.py", line 2975, in run_cell
+    result = self._run_cell(
+  File "/usr/local/lib/python3.13/dist-packages/IPython/core/interactiveshell.py", line 3030, in _run_cell
+    return runner(coro)
+  File "/usr/local/lib/python3.13/dist-packages/IPython/core/async_helpers.py", line 78, in _pseudo_sync_runner
+    coro.send(None)
+  File "/usr/local/lib/python3.13/dist-packages/IPython/core/interactiveshell.py", line 3257, in run_cell_async
+    has_raised = await self.run_ast_nodes(code_ast.body, cell_name,
+  File "/usr/local/lib/python3.13/dist-packages/IPython/core/interactiveshell.py", line 3473, in run_ast_nodes
+    if (await self.run_code(code, result,  async_=asy)):
+  File "/usr/local/lib/python3.13/dist-packages/IPython/core/interactiveshell.py", line 3553, in run_code
+    exec(code_obj, self.user_global_ns, self.user_ns)
+  File "/tmp/ipykernel_475/1584210270.py", line 441, in <cell line: 0>
+    X_raw, y_all = load_packet_npz_dataset(NPZ_DIR)
+  File "/tmp/ipykernel_475/1584210270.py", line 116, in load_packet_npz_dataset
+    logger.info("Loaded %-15s | flows=%9,d | attacks=%8,d | benign=%9,d",
+Message: 'Loaded %-15s | flows=%9,d | attacks=%8,d | benign=%9,d'
+Arguments: ('friday.npz', 396486, 205051, 191435)
+17:35:51 [INFO] Total Dataset: X=(1342306, 16, 8), y=(1342306,), Attack Ratio=17.00%
+17:35:51 [INFO] Block Split | train=939556 | val=134250 | test=268500
+17:36:35 [INFO] [Fold 1/5] Epoch  1/12 | Train Loss: 0.1036, Acc: 99.87% | Val Loss: 0.1314, Acc: 99.96% | AccGap: -0.09% | 28.1s
+17:37:02 [INFO] [Fold 1/5] Epoch  2/12 | Train Loss: 0.1035, Acc: 99.85% | Val Loss: 0.1317, Acc: 99.94% | AccGap: -0.09% | 26.6s
+17:37:29 [INFO] [Fold 1/5] Epoch  3/12 | Train Loss: 0.1030, Acc: 99.84% | Val Loss: 0.1309, Acc: 99.94% | AccGap: -0.09% | 27.3s
+17:37:55 [INFO] [Fold 1/5] Epoch  4/12 | Train Loss: 0.1031, Acc: 99.85% | Val Loss: 0.1309, Acc: 99.94% | AccGap: -0.09% | 26.1s
+17:38:21 [INFO] [Fold 1/5] Epoch  5/12 | Train Loss: 0.1031, Acc: 99.85% | Val Loss: 0.1308, Acc: 99.94% | AccGap: -0.09% | 26.0s
+17:38:47 [INFO] [Fold 1/5] Epoch  6/12 | Train Loss: 0.1026, Acc: 99.85% | Val Loss: 0.1307, Acc: 99.94% | AccGap: -0.09% | 25.7s
+17:39:12 [INFO] [Fold 1/5] Epoch  7/12 | Train Loss: 0.1026, Acc: 99.85% | Val Loss: 0.1307, Acc: 99.94% | AccGap: -0.09% | 25.4s
+17:39:38 [INFO] [Fold 1/5] Epoch  8/12 | Train Loss: 0.1026, Acc: 99.85% | Val Loss: 0.1307, Acc: 99.94% | AccGap: -0.09% | 25.8s
+17:40:04 [INFO] [Fold 1/5] Epoch  9/12 | Train Loss: 0.1028, Acc: 99.85% | Val Loss: 0.1308, Acc: 99.94% | AccGap: -0.09% | 26.1s
+17:40:30 [INFO] [Fold 1/5] Epoch 10/12 | Train Loss: 0.1026, Acc: 99.85% | Val Loss: 0.1307, Acc: 99.94% | AccGap: -0.09% | 26.0s
+17:40:56 [INFO] [Fold 1/5] Epoch 11/12 | Train Loss: 0.1026, Acc: 99.85% | Val Loss: 0.1307, Acc: 99.94% | AccGap: -0.09% | 26.0s
+17:41:21 [INFO] [Fold 1/5] Epoch 12/12 | Train Loss: 0.1026, Acc: 99.85% | Val Loss: 0.1307, Acc: 99.94% | AccGap: -0.09% | 24.7s
+17:41:24 [INFO] Fold 1 Summary | Acc: 99.96% | Recall: 99.83% | FPR: 0.01% | MCC: 0.9986
+17:41:54 [INFO] [Fold 2/5] Epoch  1/12 | Train Loss: 0.1030, Acc: 99.87% | Val Loss: 0.1380, Acc: 99.81% | AccGap: +0.06% | 26.3s
+17:42:19 [INFO] [Fold 2/5] Epoch  2/12 | Train Loss: 0.1027, Acc: 99.88% | Val Loss: 0.1374, Acc: 99.82% | AccGap: +0.06% | 25.1s
+17:42:45 [INFO] [Fold 2/5] Epoch  3/12 | Train Loss: 0.1025, Acc: 99.88% | Val Loss: 0.1367, Acc: 99.82% | AccGap: +0.06% | 26.3s
+17:43:11 [INFO] [Fold 2/5] Epoch  4/12 | Train Loss: 0.1021, Acc: 99.88% | Val Loss: 0.1365, Acc: 99.82% | AccGap: +0.06% | 26.1s
+17:43:37 [INFO] [Fold 2/5] Epoch  5/12 | Train Loss: 0.1021, Acc: 99.88% | Val Loss: 0.1365, Acc: 99.82% | AccGap: +0.06% | 26.2s
+17:44:04 [INFO] [Fold 2/5] Epoch  6/12 | Train Loss: 0.1020, Acc: 99.88% | Val Loss: 0.1362, Acc: 99.82% | AccGap: +0.05% | 26.5s
+17:44:30 [INFO] [Fold 2/5] Epoch  7/12 | Train Loss: 0.1021, Acc: 99.88% | Val Loss: 0.1363, Acc: 99.83% | AccGap: +0.05% | 26.1s
+17:44:56 [INFO] [Fold 2/5] Epoch  8/12 | Train Loss: 0.1019, Acc: 99.88% | Val Loss: 0.1359, Acc: 99.83% | AccGap: +0.05% | 25.8s
+17:45:21 [INFO] [Fold 2/5] Epoch  9/12 | Train Loss: 0.1020, Acc: 99.88% | Val Loss: 0.1362, Acc: 99.82% | AccGap: +0.06% | 25.8s
+17:45:48 [INFO] [Fold 2/5] Epoch 10/12 | Train Loss: 0.1019, Acc: 99.88% | Val Loss: 0.1361, Acc: 99.83% | AccGap: +0.05% | 26.4s
+17:46:14 [INFO] [Fold 2/5] Epoch 11/12 | Train Loss: 0.1019, Acc: 99.88% | Val Loss: 0.1360, Acc: 99.83% | AccGap: +0.05% | 26.2s
+17:46:41 [INFO] [Fold 2/5] Epoch 12/12 | Train Loss: 0.1019, Acc: 99.88% | Val Loss: 0.1360, Acc: 99.82% | AccGap: +0.06% | 26.7s
+17:46:43 [INFO] Fold 2 Summary | Acc: 99.83% | Recall: 100.00% | FPR: 0.21% | MCC: 0.9940
+17:47:12 [INFO] [Fold 3/5] Epoch  1/12 | Train Loss: 0.1038, Acc: 99.85% | Val Loss: 0.1366, Acc: 99.86% | AccGap: -0.01% | 26.8s
+17:47:39 [INFO] [Fold 3/5] Epoch  2/12 | Train Loss: 0.1027, Acc: 99.86% | Val Loss: 0.1353, Acc: 99.86% | AccGap: -0.01% | 26.5s
+17:48:06 [INFO] [Fold 3/5] Epoch  3/12 | Train Loss: 0.1024, Acc: 99.86% | Val Loss: 0.1350, Acc: 99.86% | AccGap: -0.01% | 26.8s
+17:48:32 [INFO] [Fold 3/5] Epoch  4/12 | Train Loss: 0.1043, Acc: 99.80% | Val Loss: 0.1376, Acc: 99.81% | AccGap: -0.00% | 26.5s
+17:48:59 [INFO] [Fold 3/5] Epoch  5/12 | Train Loss: 0.1022, Acc: 99.86% | Val Loss: 0.1346, Acc: 99.87% | AccGap: -0.01% | 26.7s
+17:49:25 [INFO] [Fold 3/5] Epoch  6/12 | Train Loss: 0.1022, Acc: 99.86% | Val Loss: 0.1347, Acc: 99.87% | AccGap: -0.01% | 26.2s
+17:49:51 [INFO] [Fold 3/5] Epoch  7/12 | Train Loss: 0.1022, Acc: 99.86% | Val Loss: 0.1347, Acc: 99.87% | AccGap: -0.01% | 26.0s
+17:50:18 [INFO] [Fold 3/5] Epoch  8/12 | Train Loss: 0.1021, Acc: 99.86% | Val Loss: 0.1347, Acc: 99.87% | AccGap: -0.01% | 26.6s
+17:50:44 [INFO] [Fold 3/5] Epoch  9/12 | Train Loss: 0.1021, Acc: 99.86% | Val Loss: 0.1346, Acc: 99.87% | AccGap: -0.01% | 26.7s
+17:51:11 [INFO] [Fold 3/5] Epoch 10/12 | Train Loss: 0.1020, Acc: 99.86% | Val Loss: 0.1345, Acc: 99.87% | AccGap: -0.01% | 26.4s
+17:51:37 [INFO] [Fold 3/5] Epoch 11/12 | Train Loss: 0.1020, Acc: 99.86% | Val Loss: 0.1345, Acc: 99.87% | AccGap: -0.01% | 26.6s
+17:52:04 [INFO] [Fold 3/5] Epoch 12/12 | Train Loss: 0.1021, Acc: 99.86% | Val Loss: 0.1345, Acc: 99.87% | AccGap: -0.01% | 26.8s
+17:52:06 [INFO] Fold 3 Summary | Acc: 99.87% | Recall: 100.00% | FPR: 0.16% | MCC: 0.9954
+17:52:35 [INFO] [Fold 4/5] Epoch  1/12 | Train Loss: 0.1030, Acc: 99.86% | Val Loss: 0.1375, Acc: 99.84% | AccGap: +0.02% | 26.3s
+17:53:01 [INFO] [Fold 4/5] Epoch  2/12 | Train Loss: 0.1021, Acc: 99.86% | Val Loss: 0.1365, Acc: 99.84% | AccGap: +0.02% | 26.2s
+17:53:28 [INFO] [Fold 4/5] Epoch  3/12 | Train Loss: 0.1020, Acc: 99.86% | Val Loss: 0.1364, Acc: 99.84% | AccGap: +0.02% | 26.4s
+17:53:53 [INFO] [Fold 4/5] Epoch  4/12 | Train Loss: 0.1018, Acc: 99.86% | Val Loss: 0.1363, Acc: 99.84% | AccGap: +0.02% | 25.2s
+17:54:19 [INFO] [Fold 4/5] Epoch  5/12 | Train Loss: 0.1024, Acc: 99.86% | Val Loss: 0.1371, Acc: 99.84% | AccGap: +0.02% | 25.6s
+17:54:45 [INFO] [Fold 4/5] Epoch  6/12 | Train Loss: 0.1020, Acc: 99.87% | Val Loss: 0.1364, Acc: 99.85% | AccGap: +0.02% | 26.6s
+17:55:12 [INFO] [Fold 4/5] Epoch  7/12 | Train Loss: 0.1017, Acc: 99.86% | Val Loss: 0.1360, Acc: 99.84% | AccGap: +0.02% | 26.6s
+17:55:38 [INFO] [Fold 4/5] Epoch  8/12 | Train Loss: 0.1017, Acc: 99.86% | Val Loss: 0.1361, Acc: 99.84% | AccGap: +0.02% | 26.3s
+17:56:05 [INFO] [Fold 4/5] Epoch  9/12 | Train Loss: 0.1017, Acc: 99.86% | Val Loss: 0.1359, Acc: 99.84% | AccGap: +0.02% | 26.7s
+17:56:31 [INFO] [Fold 4/5] Epoch 10/12 | Train Loss: 0.1016, Acc: 99.86% | Val Loss: 0.1359, Acc: 99.84% | AccGap: +0.02% | 26.4s
+17:56:57 [INFO] [Fold 4/5] Epoch 11/12 | Train Loss: 0.1017, Acc: 99.86% | Val Loss: 0.1359, Acc: 99.85% | AccGap: +0.02% | 25.9s
+17:57:24 [INFO] [Fold 4/5] Epoch 12/12 | Train Loss: 0.1016, Acc: 99.86% | Val Loss: 0.1359, Acc: 99.84% | AccGap: +0.02% | 26.6s
+17:57:27 [INFO] Fold 4 Summary | Acc: 99.85% | Recall: 99.99% | FPR: 0.18% | MCC: 0.9945
+17:57:57 [INFO] [Fold 5/5] Epoch  1/12 | Train Loss: 0.1032, Acc: 99.86% | Val Loss: 0.1382, Acc: 99.84% | AccGap: +0.02% | 27.1s
+17:58:23 [INFO] [Fold 5/5] Epoch  2/12 | Train Loss: 0.1030, Acc: 99.86% | Val Loss: 0.1381, Acc: 99.84% | AccGap: +0.03% | 26.1s
+17:58:50 [INFO] [Fold 5/5] Epoch  3/12 | Train Loss: 0.1022, Acc: 99.87% | Val Loss: 0.1369, Acc: 99.84% | AccGap: +0.02% | 26.8s
+17:59:16 [INFO] [Fold 5/5] Epoch  4/12 | Train Loss: 0.1022, Acc: 99.87% | Val Loss: 0.1370, Acc: 99.84% | AccGap: +0.03% | 26.7s
+17:59:42 [INFO] [Fold 5/5] Epoch  5/12 | Train Loss: 0.1029, Acc: 99.87% | Val Loss: 0.1379, Acc: 99.84% | AccGap: +0.03% | 25.9s
+18:00:09 [INFO] [Fold 5/5] Epoch  6/12 | Train Loss: 0.1020, Acc: 99.87% | Val Loss: 0.1367, Acc: 99.84% | AccGap: +0.03% | 26.5s
+18:00:36 [INFO] [Fold 5/5] Epoch  7/12 | Train Loss: 0.1019, Acc: 99.87% | Val Loss: 0.1365, Acc: 99.84% | AccGap: +0.03% | 26.8s
+18:01:02 [INFO] [Fold 5/5] Epoch  8/12 | Train Loss: 0.1020, Acc: 99.87% | Val Loss: 0.1365, Acc: 99.84% | AccGap: +0.03% | 26.8s
+18:01:30 [INFO] [Fold 5/5] Epoch  9/12 | Train Loss: 0.1019, Acc: 99.87% | Val Loss: 0.1364, Acc: 99.84% | AccGap: +0.03% | 27.1s
+18:01:59 [INFO] [Fold 5/5] Epoch 10/12 | Train Loss: 0.1018, Acc: 99.87% | Val Loss: 0.1364, Acc: 99.84% | AccGap: +0.03% | 29.6s
+18:02:28 [INFO] [Fold 5/5] Epoch 11/12 | Train Loss: 0.1018, Acc: 99.87% | Val Loss: 0.1363, Acc: 99.84% | AccGap: +0.03% | 28.3s
+18:02:53 [INFO] [Fold 5/5] Epoch 12/12 | Train Loss: 0.1018, Acc: 99.87% | Val Loss: 0.1363, Acc: 99.84% | AccGap: +0.03% | 25.6s
+18:02:56 [INFO] Fold 5 Summary | Acc: 99.84% | Recall: 100.00% | FPR: 0.19% | MCC: 0.9945
+18:03:26 [INFO] [Final] Epoch  1/12 | Train Loss: 0.1028, Acc: 99.86% | Val Loss: 0.1377, Acc: 99.82% | AccGap: +0.04% | 27.1s
+18:03:53 [INFO] [Final] Epoch  2/12 | Train Loss: 0.1026, Acc: 99.86% | Val Loss: 0.1376, Acc: 99.82% | AccGap: +0.04% | 27.0s
+18:04:21 [INFO] [Final] Epoch  3/12 | Train Loss: 0.1024, Acc: 99.86% | Val Loss: 0.1374, Acc: 99.82% | AccGap: +0.04% | 27.2s
+18:04:47 [INFO] [Final] Epoch  4/12 | Train Loss: 0.1022, Acc: 99.87% | Val Loss: 0.1372, Acc: 99.82% | AccGap: +0.05% | 26.7s
+18:05:14 [INFO] [Final] Epoch  5/12 | Train Loss: 0.1022, Acc: 99.86% | Val Loss: 0.1370, Acc: 99.82% | AccGap: +0.04% | 26.3s
+18:05:41 [INFO] [Final] Epoch  6/12 | Train Loss: 0.1024, Acc: 99.86% | Val Loss: 0.1374, Acc: 99.82% | AccGap: +0.04% | 26.9s
+18:06:07 [INFO] [Final] Epoch  7/12 | Train Loss: 0.1023, Acc: 99.86% | Val Loss: 0.1372, Acc: 99.82% | AccGap: +0.04% | 26.9s
+18:06:34 [INFO] [Final] Epoch  8/12 | Train Loss: 0.1022, Acc: 99.86% | Val Loss: 0.1369, Acc: 99.82% | AccGap: +0.04% | 26.8s
+18:07:01 [INFO] [Final] Epoch  9/12 | Train Loss: 0.1020, Acc: 99.87% | Val Loss: 0.1367, Acc: 99.82% | AccGap: +0.05% | 27.1s
+18:07:28 [INFO] [Final] Epoch 10/12 | Train Loss: 0.1021, Acc: 99.87% | Val Loss: 0.1369, Acc: 99.82% | AccGap: +0.05% | 27.0s
+18:07:56 [INFO] [Final] Epoch 11/12 | Train Loss: 0.1021, Acc: 99.87% | Val Loss: 0.1369, Acc: 99.82% | AccGap: +0.04% | 27.2s
+18:08:23 [INFO] [Final] Epoch 12/12 | Train Loss: 0.1021, Acc: 99.87% | Val Loss: 0.1369, Acc: 99.82% | AccGap: +0.05% | 27.0s
+18:08:24 [INFO] Validation Threshold Sweep Complete: Optimal Tau* = 0.77 (MCC = 0.9948)
+
+======================================================================================
+FINAL PACKET-TCN TEST RESULTS (tau=0.50 vs tau*=0.770)
+======================================================================================
+  Accuracy          : 99.84%  |  99.87%
+  Recall (TPR)      : 99.99%  |  99.73%
+  False Alarm (FPR) : 0.19%  |  0.10%
+  Precision (PPV)   : 99.07%  |  99.53%
+  Balanced Accuracy : 99.90%  |  99.81%
+  MCC               : 0.9943  |  0.9955
+  TP / TN / FP / FN : 45,575 / 222,585 / 215 / 125
+======================================================================================
+
+18:08:27 [WARNING] ONNX export failed (Module onnx is not installed!). Install onnx if needed.
+18:08:27 [INFO] Created Packet-TCN deployment bundle: tcn_pkt16_deploy_bundle.zip (0.36 MB)

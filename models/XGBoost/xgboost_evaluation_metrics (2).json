@@ -1,0 +1,20 @@
+{
+  "threshold": 0.40000000000000024,
+  "test_samples": 514431,
+  "accuracy": 99.96034453600191,
+  "attack_detection_rate_tpr": 99.94323020153278,
+  "miss_rate_fnr": 0.05676979846721544,
+  "specificity_tnr": 99.96306065035779,
+  "false_alarm_rate_fpr": 0.03693934964220636,
+  "precision": 99.76765272583022,
+  "f1_score": 99.96035919841168,
+  "f2_score": 99.90806528499762,
+  "balanced_accuracy": 99.95314542594528,
+  "matthews_correlation_coefficient_mcc": 0.998324384351163,
+  "true_positives_tp": 70420,
+  "true_negatives_tn": 443807,
+  "false_positives_fp": 164,
+  "false_negatives_fn": 40,
+  "avg_latency_us": 0.6560921913018435,
+  "throughput_fps": 1524176.0430279796
+}
